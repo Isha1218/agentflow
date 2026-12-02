@@ -5,3 +5,4 @@ inputs = ["idea.md"]
 output = "spec.md"
 critic = "plan-critic"
 cap = 2
+extract_tasks = true   # check the ## Tasks JSON before the critic sees the spec

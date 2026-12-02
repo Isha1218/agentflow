@@ -46,7 +46,7 @@ PHASE 2: CODING
 
 **Loop rule, used everywhere.** A round is one critic run. Between rounds the author revises. If the last verdict is still `block`, the script escalates. Each step has one critic unless the config adds more.
 
-**Gate 1.** `approve`, `edit <note>` (planner revises, critic re-runs, counts against the cap), or `abort`.
+**Gate 1.** The terminal lists the tasks, then asks `approve`, `edit <note>` (planner revises, then one fresh critic round; a block escalates and asks again), or `abort`.
 
 ## Approaches considered
 
@@ -117,6 +117,7 @@ Only `blocking` items cause a loop. Nits are logged and ignored.
 | Loop | Cap |
 |---|---|
 | Plan critic rounds | 2 default, 3 with `--deep` |
+| Spec-format fixes (bad `## Tasks` JSON) | 2 per round, before the critic sees the spec |
 | Test/lint/CI fix | 3, then one automatic retry with a stronger model |
 | PR critic fix | 2 |
 | Conflict on merge | resume coder once, then escalate |
@@ -162,6 +163,7 @@ Only `blocking` items cause a loop. Nits are logged and ignored.
 **M1: Plan, critic, gate 1.**
 - Build: a single planner produces `spec.md` (plan + architecture + `## Tasks` JSON; the script extracts and validates it). Critic loop per the loop rule. Gate 1 in the terminal.
 - Done when: one command yields an approvable spec with blocking issues visibly addressed.
+- **Done (2026-12-02):** `agentflow run "<idea>"` runs the steps in `pipeline.toml`. A step with `extract_tasks = true` has its Tasks JSON checked in code (shape, unique ids, known deps, no cycles, non-empty tests) and fixed by the planner before any critic call. Output: `spec.md`, `tasks.json`, `verdicts/`, `state.json`, `cost.jsonl`, and `escalation.md` if the cap is hit. Real run, idea → spec → edit → re-check → approve: $0.26.
 
 **M2: One coder, one PR.**
 - Build: `af-coder.md`, one branch, the local test/lint loop, one PR to main, CI poll on that PR, escalation and `agentflow resume`.
