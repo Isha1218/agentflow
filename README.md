@@ -8,28 +8,36 @@ You step in twice: to approve the plan, and to merge the result.
 
 ## How it works
 
+**1. Plan** (once)
+
 ```mermaid
-flowchart TD
-    A([You give an idea]) --> B[Planner writes an overview]
-    B --> C{Critic happy?}
-    C -- "no (max 2 tries)" --> B
-    C -- yes --> D[/You approve the overview/]
-    D --> E[Spec writer details the next milestone]
-    E --> F{Critic happy, and<br>overview unchanged?}
-    F -- no --> G[/You decide/]
-    G --> H
-    F -- yes --> H[Coders build the tasks]
-    H --> I{Tests and CI pass?}
-    I -- "no (max 3 tries)" --> H
-    I -- yes --> J{Code critic happy?}
-    J -- no --> H
-    J -- yes --> K[Merged into the feature branch]
-    K --> L{More milestones?}
-    L -- yes --> E
-    L -- no --> M[/You review one final PR/]
+flowchart LR
+    A([Your idea]) --> B[Planner writes<br>an overview]
+    B --> C{Critic OK?}
+    C -- "no: retry" --> B
+    C -- yes --> D[/You approve/]
+    classDef you fill:#ffe8a3,stroke:#b58900,color:#000
+    class A,D you
 ```
 
-Boxes with slanted sides are where you come in.
+**2. Build** (for each milestone, in order)
+
+```mermaid
+flowchart LR
+    E[Spec writer<br>details it] --> F{Critic OK?<br>Overview same?}
+    F -- no --> G[/You decide/]
+    F -- yes --> H[Coders build<br>the tasks]
+    G --> H
+    H --> I{Tests, CI,<br>code critic OK?}
+    I -- "no: retry" --> H
+    I -- yes --> K[Merged]
+    classDef you fill:#ffe8a3,stroke:#b58900,color:#000
+    class G you
+```
+
+**3. Finish:** you review and merge one PR.
+
+Yellow boxes are where you come in.
 
 ## The ideas behind it
 

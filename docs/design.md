@@ -52,7 +52,7 @@ If a coder makes a choice the spec did not cover, the script adds it to the spec
 
 ```mermaid
 flowchart LR
-    A[Coder finishes] --> B{Local tests<br>and lint pass?}
+    A[Coder writes<br>or fixes code] --> B{Local tests<br>and lint pass?}
     B -- no --> A
     B -- yes --> C[Push and open PR]
     C --> D{CI passes?}
