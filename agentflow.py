@@ -6,9 +6,12 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import tomllib
+import uuid
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent
@@ -18,6 +21,7 @@ DEFAULT_CONFIG = """\
 test_cmd = ""
 lint_cmd = ""
 ci_check_name = "pytest"
+base_branch = "main"
 max_parallel = 3
 """
 
@@ -25,7 +29,9 @@ STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate
 
 
 class AgentError(Exception):
-    pass
+    def __init__(self, message, subtype=None):
+        super().__init__(message)
+        self.subtype = subtype
 
 
 def load_pipeline(path):
@@ -46,8 +52,8 @@ def load_pipeline(path):
         step.setdefault("check", None)
         step.setdefault("each", None)
         step.setdefault("gate", "always")
-        if step["check"] not in (None, "overview", "spec"):
-            raise ValueError(f"{path}: step {i}: check must be 'overview' or 'spec'")
+        if step["check"] not in (None, "overview", "spec", "code"):
+            raise ValueError(f"{path}: step {i}: check must be 'overview', 'spec' or 'code'")
         if step["each"] not in (None, "milestone"):
             raise ValueError(f"{path}: step {i}: each must be 'milestone'")
         if step["gate"] not in ("always", "auto"):
@@ -55,13 +61,19 @@ def load_pipeline(path):
     return steps
 
 
-def max_turns(role):
-    """maxTurns from agents/af-<role>.md. Headless --agent ignores it, so we pass --max-turns."""
+def agent_setting(role, key):
+    """One frontmatter value from agents/af-<role>.md, or None."""
     path = HOME / "agents" / f"af-{role}.md"
     if not path.exists():
         return None
-    m = re.search(r"^maxTurns:\s*(\d+)\s*$", path.read_text(), re.MULTILINE)
-    return int(m.group(1)) if m else None
+    m = re.search(rf"^{key}:\s*(.+?)\s*$", path.read_text(), re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def max_turns(role):
+    """Headless --agent ignores maxTurns, so we pass --max-turns."""
+    value = agent_setting(role, "maxTurns")
+    return int(value) if value and value.isdigit() else None
 
 
 def init(target):
@@ -80,15 +92,27 @@ def init(target):
     return af
 
 
-def call(role, prompt, run_dir, schema=None, cwd=None):
-    """Run agent af-<role> on prompt. Returns text, or a dict when schema is given."""
+def call(role, prompt, run_dir, schema=None, cwd=None, session=None, model=None):
+    """Run agent af-<role> on prompt. Returns text, or a dict when schema is given.
+    session: a dict. With "new": True its "id" starts a new session (--session-id);
+    otherwise a set "id" is resumed. The id is updated from the result."""
     cmd = [
         os.environ.get("AGENTFLOW_CLAUDE", "claude"),
         "-p", "--agent", f"af-{role}",
         "--output-format", "json",
         "--settings", NO_HOOKS,
-        "--no-session-persistence",
     ]
+    if session is None:
+        cmd.append("--no-session-persistence")
+    elif session.get("new"):
+        cmd += ["--session-id", session["id"]]
+    elif session.get("id"):
+        cmd += ["--resume", session["id"]]
+    if model:
+        cmd += ["--model", model]
+    mode = agent_setting(role, "permissionMode")
+    if mode:
+        cmd += ["--permission-mode", mode, "--allowedTools", agent_setting(role, "tools").replace(" ", "")]
     turns = max_turns(role)
     if turns:
         cmd += ["--max-turns", str(turns)]
@@ -113,9 +137,11 @@ def call(role, prompt, run_dir, schema=None, cwd=None):
     }
     with open(run_dir / "cost.jsonl", "a") as f:
         f.write(json.dumps(entry) + "\n")
+    if session is not None and out.get("session_id"):
+        session["id"] = out["session_id"]
 
     if out.get("is_error") or out.get("subtype") != "success":
-        raise AgentError(f"af-{role}: {out.get('subtype')}: {str(out.get('result'))[:500]}")
+        raise AgentError(f"af-{role}: {out.get('subtype')}: {str(out.get('result'))[:500]}", out.get("subtype"))
     if schema:
         if out.get("structured_output") is None:
             raise AgentError(f"af-{role}: no structured output")
@@ -272,8 +298,42 @@ def overview_changes(text):
     return body or "(missing Overview changes section)"
 
 
+# ---------- Run state ----------
+
+def load_state(run_dir):
+    path = run_dir / "state.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_state(run_dir, **fields):
+    """Merge fields into state.json (dict values merge one level) and write atomically."""
+    state = load_state(run_dir)
+    for key, value in fields.items():
+        if isinstance(value, dict) and isinstance(state.get(key), dict):
+            state[key] = {**state[key], **value}
+        else:
+            state[key] = value
+    tmp = run_dir / "state.json.tmp"
+    tmp.write_text(json.dumps(state, indent=1) + "\n")
+    tmp.replace(run_dir / "state.json")
+    return state
+
+
+def read_config(target):
+    path = Path(target) / ".agentflow" / "config.toml"
+    config = tomllib.loads(DEFAULT_CONFIG)
+    if path.exists():
+        config.update(tomllib.loads(path.read_text()))
+    return config
+
+
+class Stop(Exception):
+    """The run stopped and can be resumed (escalated)."""
+
+
 # ---------- Phase 1: planning ----------
 # A job is one document to write: {"step": step, "out": "specs/m1.md", "milestone": {...} or None}.
+# `cwd` is where agents run: the target repo, or the worktree once coding has started.
 
 def section(title, text):
     return f"# {title}\n\n{text.strip()}\n\n"
@@ -290,45 +350,51 @@ def new_run_dir(af, idea):
 
 
 def ask(prompt):
-    try:
-        return input(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
-        print("abort (no input)")
-        return "abort"
+    """Ctrl-C and closed input are not answers: they interrupt the run (see run/resume)."""
+    return input(prompt).strip()
 
 
-def repo_facts(target):
+def repo_facts(cwd):
     files = []
-    for root, dirs, names in os.walk(target):
+    for root, dirs, names in os.walk(cwd):
         dirs[:] = [d for d in dirs if d not in (".git", ".agentflow")]
-        files += [os.path.relpath(os.path.join(root, n), target) for n in names]
+        files += [os.path.relpath(os.path.join(root, n), cwd) for n in names if n != ".git"]
     if not files:
         return section("Repo: empty", "No code exists yet.")
     top = sorted({f.split(os.sep)[0] for f in files})
     return section("Repo", f"{len(files)} files. Top level: {', '.join(top[:30])}")
 
 
+def fill(name, job):
+    return name.format(id=job["milestone"]["id"]) if job["milestone"] else name
+
+
 def earlier_specs(job, run_dir):
     if not job["milestone"]:
         return ""
-    ms = json.loads((run_dir / "milestones.json").read_text())
-    text = ""
-    for m in ms:
+    coded = load_state(run_dir).get("milestones", {})
+    built, planned = "", ""
+    for m in json.loads((run_dir / "milestones.json").read_text()):
         if m["id"] == job["milestone"]["id"]:
             break
         path = run_dir / "specs" / f"{m['id']}.md"
         if path.exists():
-            text += f"## Spec {m['id']}\n\n{path.read_text().strip()}\n\n"
-    return section("Earlier specs (planned, not built)", text) if text else ""
+            text = f"## Spec {m['id']}\n\n{path.read_text().strip()}\n\n"
+            if coded.get(m["id"]) == "coded":
+                built += text
+            else:
+                planned += text
+    out = section("Earlier specs (built)", built) if built else ""
+    return out + (section("Earlier specs (planned, not built)", planned) if planned else "")
 
 
-def context(job, run_dir, target):
+def context(job, run_dir, cwd):
     """What both the author and the critic see."""
-    text = "".join(section(name, (run_dir / name).read_text()) for name in job["step"]["inputs"])
+    text = "".join(section(fill(n, job), (run_dir / fill(n, job)).read_text()) for n in job["step"]["inputs"])
     text += earlier_specs(job, run_dir)
     if job["milestone"]:
         text += section("Milestone", json.dumps(job["milestone"]))
-    return text + repo_facts(target)
+    return text + repo_facts(cwd)
 
 
 def writing_rules():
@@ -347,7 +413,7 @@ def write_and_check(job, run_dir, text):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text)
     kind = job["step"]["check"]
-    if not kind:
+    if kind not in CHECKS:
         return []
     rules = CHECKS[kind]
     found = [issue(f"## {h}", f"missing required heading '## {h}'", f"add a '## {h}' section")
@@ -364,28 +430,28 @@ def write_and_check(job, run_dir, text):
 
     if kind == "overview":
         path = run_dir / "milestones.json"
-        if errors or err:
+        if errors:
             path.unlink(missing_ok=True)
         else:
             path.write_text(json.dumps(data, indent=2))
-    elif not errors and not err:
+    elif not errors:
         out.with_name(out.stem + ".tasks.json").write_text(json.dumps(data, indent=2))
     return found
 
 
-def author_prompt(job, run_dir, target):
-    return context(job, run_dir, target) + writing_rules()
+def author_prompt(job, run_dir, cwd):
+    return context(job, run_dir, cwd) + writing_rules()
 
 
-def revise(job, run_dir, target, issues, note=None):
-    prompt = author_prompt(job, run_dir, target)
+def revise(job, run_dir, cwd, issues, note=None):
+    prompt = author_prompt(job, run_dir, cwd)
     prompt += section("Your previous output", (run_dir / job["out"]).read_text())
     if issues:
         prompt += section("Blocking issues to fix", json.dumps(issues, indent=2))
     if note:
         prompt += section("Change requested by the human", note)
     prompt += "Return the full revised output.\n"
-    return write_and_check(job, run_dir, call(job["step"]["role"], prompt, run_dir, cwd=target))
+    return write_and_check(job, run_dir, call(job["step"]["role"], prompt, run_dir, cwd=cwd))
 
 
 def verdict_path(job, run_dir):
@@ -396,7 +462,7 @@ def verdict_path(job, run_dir):
     return vdir / f"{prefix}-{n}.json"
 
 
-def critic_loop(job, run_dir, target, issues, rounds):
+def critic_loop(job, run_dir, cwd, issues, rounds):
     """Loop rule: a round is one critic run; the author revises between rounds.
     Script-check issues are fixed (max 2) before the critic sees anything.
     Returns the last blocking list ([] means pass)."""
@@ -404,37 +470,43 @@ def critic_loop(job, run_dir, target, issues, rounds):
     for r in range(1, rounds + 1):
         fixes = 0
         while issues and fixes < 2:
-            issues = revise(job, run_dir, target, issues)
+            issues = revise(job, run_dir, cwd, issues)
             fixes += 1
         if issues:
             return issues
         if not step["critic"]:
             return []
-        prompt = context(job, run_dir, target) + critic_label(job) + "\n\n" + (run_dir / job["out"]).read_text()
-        verdict = call(step["critic"], prompt, run_dir, schema=VERDICT_SCHEMA, cwd=target)
+        prompt = context(job, run_dir, cwd) + critic_label(job) + "\n\n" + (run_dir / job["out"]).read_text()
+        verdict = call(step["critic"], prompt, run_dir, schema=VERDICT_SCHEMA, cwd=cwd)
         verdict_path(job, run_dir).write_text(json.dumps(verdict, indent=2))
         print(f"  {step['critic']} round {r}: {verdict['verdict']} ({len(verdict['blocking'])} blocking)")
         if verdict["verdict"] == "pass" or not verdict["blocking"]:
             return []
         if r < rounds:
-            issues = revise(job, run_dir, target, verdict["blocking"])
+            issues = revise(job, run_dir, cwd, verdict["blocking"])
         else:
             return verdict["blocking"]
 
 
-def run_step(job, run_dir, target):
+def run_step(job, run_dir, cwd):
     print(f"step {job['step']['role']} -> {job['out']}")
-    prompt = author_prompt(job, run_dir, target) + f"Produce {job['out']} as your final message.\n"
-    issues = write_and_check(job, run_dir, call(job["step"]["role"], prompt, run_dir, cwd=target))
-    return critic_loop(job, run_dir, target, issues, job["step"]["cap"])
+    prompt = author_prompt(job, run_dir, cwd) + f"Produce {job['out']} as your final message.\n"
+    issues = write_and_check(job, run_dir, call(job["step"]["role"], prompt, run_dir, cwd=cwd))
+    return critic_loop(job, run_dir, cwd, issues, job["step"]["cap"])
 
 
-def escalate(run_dir, job, issues):
-    text = f"# Escalation\n\n`{job['out']}` still has blocking issues after its retry limit.\n\n"
-    for b in issues:
+def escalate(run_dir, what, issues=None, report=None, stop=False):
+    """Write escalation.md and beep. stop=True also marks the run stopped (resumable) and raises Stop."""
+    text = f"# Escalation\n\n{what}\n\n"
+    for b in issues or []:
         text += f"- **{b['where']}**: {b['issue']}\n  - fix: {b['fix']}\n"
+    if report:
+        text += f"```\n{report.strip()[-4000:]}\n```\n"
     (run_dir / "escalation.md").write_text(text)
     print("\a" + text)
+    if stop:
+        save_state(run_dir, status="escalated", stopped="escalated")
+        raise Stop()
 
 
 def total_cost(run_dir):
@@ -442,17 +514,6 @@ def total_cost(run_dir):
     if not path.exists():
         return 0.0
     return sum(json.loads(line)["cost_usd"] for line in path.read_text().splitlines() if line)
-
-
-def set_status(run_dir, status=None, spec=None):
-    """Merge into state.json. spec=(id, "auto" | "approved")."""
-    path = run_dir / "state.json"
-    state = json.loads(path.read_text()) if path.exists() else {"status": None, "specs": {}}
-    if status:
-        state["status"] = status
-    if spec:
-        state["specs"][spec[0]] = spec[1]
-    path.write_text(json.dumps(state) + "\n")
 
 
 def show(job, run_dir):
@@ -475,7 +536,7 @@ def add_approved_change(run_dir, job, change):
     path.write_text(text + f"\n### From spec {job['milestone']['id']}\n\n{change.strip()}\n")
 
 
-def gate(job, run_dir, target, reasons=()):
+def gate(job, run_dir, cwd, reasons=()):
     """Overview gate or spec gate. 'edit <note>' revises, then gets one fresh critic round."""
     for r in reasons:
         print(f"  why: {r}")
@@ -495,34 +556,36 @@ def gate(job, run_dir, target, reasons=()):
         if answer == "abort":
             return "aborted"
         if answer.startswith("edit ") and answer[5:].strip():
-            issues = revise(job, run_dir, target, [], note=answer[5:].strip())
-            issues = critic_loop(job, run_dir, target, issues, 1)
+            issues = revise(job, run_dir, cwd, [], note=answer[5:].strip())
+            issues = critic_loop(job, run_dir, cwd, issues, 1)
             if issues:
-                escalate(run_dir, job, issues)
+                escalate(run_dir, f"`{job['out']}` still has blocking issues after its retry limit.", issues)
         else:
             print("type: approve, edit <what to change>, or abort")
 
 
-def run_milestones(step, run_dir, target):
-    ms = json.loads((run_dir / "milestones.json").read_text())
-    for m in ms:
-        job = {"step": step, "out": step["output"].format(id=m["id"]), "milestone": m}
-        issues = run_step(job, run_dir, target)
-        reasons = []
+def spec_milestone(step, m, run_dir, cwd, resumed=False):
+    """Write (or re-show) one milestone spec. Returns "auto", "approved" or "aborted"."""
+    job = {"step": step, "out": step["output"].format(id=m["id"]), "milestone": m}
+    reasons = []
+    if resumed and (run_dir / job["out"]).exists():
+        reasons.append("resumed")
+    else:
+        issues = run_step(job, run_dir, cwd)
         if issues:
-            escalate(run_dir, job, issues)
+            escalate(run_dir, f"`{job['out']}` still has blocking issues after its retry limit.", issues)
             reasons.append("the critic still says no (see escalation.md)")
-        change = overview_changes((run_dir / job["out"]).read_text())
-        if change:
-            reasons.append(f'changes the overview: "{change.splitlines()[0][:100]}"')
-        if step["gate"] == "auto" and not reasons:
-            print(f"spec {m['id']}: critic OK, no overview changes. Going ahead.")
-            set_status(run_dir, spec=(m["id"], "auto"))
-            continue
-        if gate(job, run_dir, target, reasons) == "aborted":
-            return "aborted"
-        set_status(run_dir, spec=(m["id"], "approved"))
-    return "done"
+    change = overview_changes((run_dir / job["out"]).read_text())
+    if change:
+        reasons.append(f'changes the overview: "{change.splitlines()[0][:100]}"')
+    if step["gate"] == "auto" and not reasons:
+        print(f"spec {m['id']}: critic OK, no overview changes. Going ahead.")
+        save_state(run_dir, specs={m["id"]: "auto"})
+        return "auto"
+    if gate(job, run_dir, cwd, reasons) == "aborted":
+        return "aborted"
+    save_state(run_dir, specs={m["id"]: "approved"})
+    return "approved"
 
 
 def slugify(text):
@@ -530,36 +593,524 @@ def slugify(text):
     return "-".join(words) or "run"
 
 
+# ---------- Phase 2: coding ----------
+
+def git(cwd, *args, check=True):
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def gh(cwd, *args):
+    """Run gh; returns (exit code, stdout, stderr)."""
+    proc = subprocess.run([os.environ.get("AGENTFLOW_GH", "gh"), *args], cwd=cwd, capture_output=True, text=True)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def worktree_path(target, run_dir):
+    target = Path(target).resolve()
+    return target.parent / f"{target.name}-af" / run_dir.name
+
+
+def preflight(target, run_dir, config):
+    """Cheap checks before any agent call. Raises RuntimeError with a readable message."""
+    branch, base = f"af/{run_dir.name}", config["base_branch"]
+    if subprocess.run(["git", "rev-parse", "--git-dir"], cwd=target, capture_output=True).returncode:
+        raise RuntimeError(f"{target} is not a git repo")
+    if git(target, "rev-parse", "--verify", "--quiet", base, check=False) == "":
+        raise RuntimeError(f"no branch '{base}' (set base_branch in .agentflow/config.toml)")
+    if git(target, "branch", "--list", branch):
+        raise RuntimeError(f"{branch} exists")
+    if worktree_path(target, run_dir).exists():
+        raise RuntimeError(f"{worktree_path(target, run_dir)} exists")
+    if not git(target, "remote", "get-url", "origin", check=False):
+        raise RuntimeError("no git remote 'origin'")
+    if gh(target, "auth", "status")[0] != 0:
+        raise RuntimeError("gh is missing or not logged in (run: gh auth login)")
+    if not git(target, "ls-remote", "--heads", "origin", base, check=False):
+        raise RuntimeError(f"origin has no branch '{base}' (push it first)")
+    if git(target, "ls-remote", "--heads", "origin", branch, check=False):
+        raise RuntimeError(f"origin already has {branch}")
+
+
+def make_worktree(target, run_dir, config):
+    path = worktree_path(target, run_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git(target, "worktree", "add", "-b", f"af/{run_dir.name}", str(path), config["base_branch"])
+    print(f"worktree: {path} (branch af/{run_dir.name})")
+    return path
+
+
+def run_checks(cwd, config):
+    """Run test_cmd then lint_cmd. Returns (ok, report)."""
+    ok, report = True, ""
+    cmds = [(k, config.get(k, "")) for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip()]
+    if not cmds:
+        print("  no checks configured")
+        return True, "no checks configured"
+    for name, cmd in cmds:
+        try:
+            proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=600)
+            code, output = proc.returncode, proc.stdout + proc.stderr
+        except subprocess.TimeoutExpired:
+            code, output = "timeout", "timed out after 600s"
+        if code != 0:
+            ok = False
+        report += f"$ {cmd}\nexit {code}\n{output[-3000:]}\n"
+    return ok, report
+
+
+def commit_leftovers(wt, message):
+    if git(wt, "status", "--porcelain"):
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", message)
+
+
+def coder_decisions(text):
+    parts = re.split(r"^## Decisions\s*$", text, flags=re.MULTILINE)
+    if len(parts) < 2:
+        return []
+    body = re.split(r"^## ", parts[-1], flags=re.MULTILINE)[0]
+    items = [l.strip()[2:].strip() for l in body.splitlines() if l.strip().startswith(("- ", "* "))]
+    return [i for i in items if i.strip(" .`*").lower() != "none"]
+
+
+def append_decisions(spec_path, items):
+    """Insert '- (coder) ...' bullets at the end of the spec's Decisions section, skipping duplicates."""
+    text = spec_path.read_text()
+    new = [f"- (coder) {i}" for i in items if f"- (coder) {i}" not in text]
+    if not new:
+        return 0
+    m = re.search(r"^## Overview changes", text, re.MULTILINE)
+    at = m.start() if m else len(text)
+    spec_path.write_text(text[:at].rstrip() + "\n" + "\n".join(new) + "\n\n" + text[at:])
+    return len(new)
+
+
+def coder_call(run_dir, wt, mid, prompt, full_prompt, model=None):
+    """One coder call on milestone mid's session. Returns True if the coder finished its turn.
+    Decisions are added to the spec at once. A lost session falls back to a fresh one."""
+    saved = load_state(run_dir).get("sessions", {}).get(mid)
+    session = {"id": saved} if saved else {"id": str(uuid.uuid4()), "new": True}
+    # Save the id and coder_finished=False before the call, so an interrupt can resume it.
+    save_state(run_dir, sessions={mid: session["id"]}, coder_finished=False)
+    try:
+        try:
+            text = call("coder", prompt, run_dir, cwd=wt, session=session, model=model)
+        except AgentError as e:
+            if session.get("new") or e.subtype:
+                raise
+            print("  saved coder session not found; starting a fresh one")
+            session = {"id": str(uuid.uuid4()), "new": True}
+            save_state(run_dir, sessions={mid: session["id"]})
+            text = call("coder", full_prompt + "\n" + prompt, run_dir, cwd=wt, session=session, model=model)
+    except AgentError as e:
+        save_state(run_dir, sessions={mid: session["id"]})
+        if e.subtype == "error_max_turns":
+            return False
+        raise
+    save_state(run_dir, sessions={mid: session["id"]}, coder_finished=True)
+    n = append_decisions(run_dir / "specs" / f"{mid}.md", coder_decisions(text))
+    if n:
+        print(f"  {n} coder decision(s) added to specs/{mid}.md")
+    return True
+
+
+def verify(run_dir, wt, config, base, label):
+    commit_leftovers(wt, f"{label}: uncommitted coder changes")
+    if git(wt, "rev-parse", "HEAD") == base:
+        return False, "no commit since milestone start"
+    return run_checks(wt, config)
+
+
+def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label):
+    """Resume the coder until it finishes and checks pass. Shares state['retries']:
+    3 tries, then 1 on Opus. Returns (ok, report)."""
+    while True:
+        tries = load_state(run_dir).get("retries", 0)
+        if tries >= 4:
+            return False, report
+        tries += 1
+        save_state(run_dir, retries=tries)
+        model = "opus" if tries == 4 else None
+        print(f"  coder fix {tries}/3{' (opus)' if model else ''}")
+        message = section("Checks failed or work is unfinished", report) + \
+            "Fix it and finish any remaining tasks. Commit. End with ## Decisions.\n"
+        finished = coder_call(run_dir, wt, mid, message, full_prompt, model)
+        ok, report = verify(run_dir, wt, config, base, label)
+        if not finished:
+            report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
+        if ok and finished:
+            print("  checks pass")
+            return True, report
+
+
+def coder_prompt(job, run_dir, wt, config):
+    checks = "\n".join(f"- {k}: `{config[k]}`" for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip())
+    return context(job, run_dir, wt) + section("Checks you must pass", checks or "none configured") + \
+        f"Implement milestone {job['milestone']['id']} now, task by task, committing as you go.\n"
+
+
+def code_milestone(step, m, run_dir, wt, config, resumed=False):
+    job = {"step": step, "out": step["output"].format(id=m["id"]), "milestone": m}
+    full = coder_prompt(job, run_dir, wt, config)
+    state = load_state(run_dir)
+    if resumed and state.get("phase") == "code" and state.get("milestone") == m["id"]:
+        base = state["base"][m["id"]]
+        commit_leftovers(wt, f"{m['id']}: uncommitted changes before resume")
+        ok, report = verify(run_dir, wt, config, base, m["id"])
+        if not (ok and state.get("coder_finished")):
+            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"])
+    else:
+        base = git(wt, "rev-parse", "HEAD")
+        save_state(run_dir, status="coding", phase="code", milestone=m["id"], base={m["id"]: base},
+                   retries=0, coder_finished=False)
+        print(f"step coder -> {job['out']}")
+        finished = coder_call(run_dir, wt, m["id"], full, full)
+        ok, report = verify(run_dir, wt, config, base, m["id"])
+        if not finished:
+            report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
+        if not (ok and finished):
+            print("  checks failed" if finished else "  coder ran out of turns")
+            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"])
+    if not ok:
+        escalate(run_dir, f"Milestone {m['id']}: checks still fail after 3 tries and 1 on Opus.", report=report, stop=True)
+    commits = git(wt, "rev-list", "--count", f"{base}..HEAD")
+    (run_dir / job["out"]).parent.mkdir(parents=True, exist_ok=True)
+    (run_dir / job["out"]).write_text(f"# {m['id']}\n\n{commits} commits since {base[:7]}\n\n{report[-2000:]}\n")
+    print(f"  {m['id']}: {commits} commits")
+    save_state(run_dir, milestones={m["id"]: "coded"}, phase=None, milestone=None)
+
+
+# ---------- Phase 3: pull request and CI ----------
+
+def anchor(heading):
+    return re.sub(r"[^a-z0-9 -]", "", heading.lower()).replace(" ", "-")
+
+
+def spec_section_text(text, heading):
+    m = re.search(rf"^## {re.escape(heading)}\s*$(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def copy_specs(run_dir, wt):
+    dest = wt / "docs" / "specs" / run_dir.name
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy(run_dir / "overview.md", dest / "overview.md")
+    for m in json.loads((run_dir / "milestones.json").read_text()):
+        if (run_dir / "specs" / f"{m['id']}.md").exists():
+            shutil.copy(run_dir / "specs" / f"{m['id']}.md", dest / f"{m['id']}.md")
+    git(wt, "add", "-A", str(dest))
+    if git(wt, "status", "--porcelain", str(dest)):
+        git(wt, "commit", "-q", "-m", f"{run_dir.name}: specs")
+        print(f"specs: copied to docs/specs/{run_dir.name}/ and committed")
+
+
+def pr_body(run_dir, wt, repo_url, base_branch, short=False):
+    name, branch = run_dir.name, f"af/{run_dir.name}"
+    log = [l.split(" ", 1) for l in git(wt, "log", "--format=%h %s", f"{base_branch}..HEAD").splitlines() if l]
+    used = set()
+    body = f"Made by agentflow. Specs: [docs/specs/{name}/]({repo_url}/tree/{branch}/docs/specs/{name})\n"
+    for m in json.loads((run_dir / "milestones.json").read_text()):
+        spec_path = run_dir / "specs" / f"{m['id']}.md"
+        tasks_path = run_dir / "specs" / f"{m['id']}.tasks.json"
+        url = f"{repo_url}/blob/{branch}/docs/specs/{name}/{m['id']}.md"
+        body += f"\n## {m['id']}: {m['title']}\n\n| Task | Spec section | Commits |\n|---|---|---|\n"
+        for t in json.loads(tasks_path.read_text()) if tasks_path.exists() else []:
+            mine = [h for h, s in log if s.startswith(f"{m['id']} {t['id']}:")]
+            used.update(mine)
+            body += f"| {t['id']} {t['title'][:70]} | [{t['section']}]({url}#{anchor(t['section'])}) | {' '.join(mine) or '-'} |\n"
+        if short:
+            body += f"\n[Decisions]({url}#decisions)\n"
+        elif spec_path.exists():
+            body += f"\n### Decisions\n\n{spec_section_text(spec_path.read_text(), 'Decisions')}\n"
+    other = [(h, s) for h, s in log if h not in used]
+    if other:
+        body += "\n## Other commits\n\n" + "".join(f"- {h} {s}\n" for h, s in other)
+    if not short and len(body) > 60000:
+        return pr_body(run_dir, wt, repo_url, base_branch, short=True)
+    return body
+
+
+def push(run_dir, wt):
+    proc = subprocess.run(["git", "push", "-q", "-u", "origin", f"af/{run_dir.name}"], cwd=wt, capture_output=True, text=True)
+    if proc.returncode:
+        escalate(run_dir, "git push was rejected.", report=proc.stderr, stop=True)
+    print(f"pushed af/{run_dir.name}")
+
+
+def write_body(run_dir, wt, config):
+    _, url, _ = gh(wt, "repo", "view", "--json", "url", "-q", ".url")
+    path = run_dir / "pr_body.md"
+    path.write_text(pr_body(run_dir, wt, url, config["base_branch"]))
+    return path
+
+
+def open_pr(run_dir, wt, config):
+    """Push and open the PR once. Reuses a saved or existing PR."""
+    push(run_dir, wt)
+    pr = load_state(run_dir).get("pr_url")
+    if not pr:
+        code, out, _ = gh(wt, "pr", "list", "--head", f"af/{run_dir.name}", "--json", "url", "-q", ".[0].url")
+        pr = out if code == 0 and out.startswith("http") else None
+    body = write_body(run_dir, wt, config)
+    if pr:
+        gh(wt, "pr", "edit", pr, "--body-file", str(body))
+    else:
+        idea = (run_dir / "idea.md").read_text().strip().splitlines()[0]
+        code, out, err = gh(wt, "pr", "create", "--base", config["base_branch"], "--head", f"af/{run_dir.name}",
+                            "--title", ("agentflow: " + idea)[:70], "--body-file", str(body))
+        if code:
+            escalate(run_dir, "gh pr create failed.", report=err or out, stop=True)
+        pr = out.splitlines()[-1]
+    save_state(run_dir, pr_url=pr, status="pr")
+    print(f"PR: {pr}")
+    return pr
+
+
+def ci_report(wt, failing):
+    report = ""
+    for c in failing:
+        report += f"check {c['name']}: {c['bucket']} {c.get('link', '')}\n"
+        m = re.search(r"github\.com/.+/actions/runs/(\d+)", c.get("link", ""))
+        if m:
+            code, out, _ = gh(wt, "run", "view", m.group(1), "--log-failed")
+            if code == 0:
+                report += out[-3000:] + "\n"
+    return report
+
+
+def wait_ci(wt, pr, name, timeout=900, interval=30, sleep=None, now=None):
+    """Poll until every check called `name` on the PR head is exactly pass.
+    Returns ("pass" | "fail" | "stuck", report)."""
+    sleep, now = sleep or time.sleep, now or time.monotonic
+    start, seen, last_err = now(), set(), ""
+    while now() - start < timeout:
+        head = git(wt, "rev-parse", "HEAD")
+        _, pr_head, _ = gh(wt, "pr", "view", pr, "--json", "headRefOid", "-q", ".headRefOid")
+        code, out, err = gh(wt, "pr", "checks", pr, "--json", "name,bucket,link")
+        try:
+            checks = json.loads(out) if out else []
+        except json.JSONDecodeError:
+            checks, last_err = [], err or out
+        seen.update(c["name"] for c in checks)
+        mine = [c for c in checks if c["name"] == name]
+        if pr_head == head and mine:
+            if any(c["bucket"] == "fail" for c in mine):
+                return "fail", ci_report(wt, [c for c in mine if c["bucket"] == "fail"])
+            if any(c["bucket"] in ("cancel", "skipping") for c in mine):
+                return "stuck", ci_report(wt, mine)
+            if all(c["bucket"] == "pass" for c in mine):
+                print(f"  ci {name}: pass")
+                return "pass", ""
+        sleep(interval)
+    return "stuck", f"no '{name}' pass within {timeout // 60} minutes. checks seen: {sorted(seen) or 'none'}. {last_err}"
+
+
+def finish(run_dir, wt, config, resumed=False):
+    """Copy specs, open the PR, then wait for CI, fixing failures within one shared budget."""
+    state = load_state(run_dir)
+    last = json.loads((run_dir / "milestones.json").read_text())[-1]["id"]
+    full = section("You are fixing CI for this run", f"Specs are in docs/specs/{run_dir.name}/.")
+    if not (resumed and state.get("phase") == "ci"):
+        save_state(run_dir, status="coded", phase="pr")
+        commit_leftovers(wt, f"{run_dir.name}: uncommitted changes")
+        copy_specs(run_dir, wt)
+        pr = open_pr(run_dir, wt, config)
+        save_state(run_dir, phase="ci", retries=0)
+    else:
+        pr = state["pr_url"]
+        commit_leftovers(wt, f"{run_dir.name}: uncommitted changes before resume")
+        _, pr_head, _ = gh(wt, "pr", "view", pr, "--json", "headRefOid", "-q", ".headRefOid")
+        if pr_head != git(wt, "rev-parse", "HEAD"):
+            ok, report = run_checks(wt, config)
+            if not ok:
+                ok, report = fix_loop(run_dir, wt, config, last, pr_head, report, full, run_dir.name)
+                if not ok:
+                    escalate(run_dir, "CI fixes: local checks still fail after the retry budget.", report=report, stop=True)
+            copy_specs(run_dir, wt)
+            open_pr(run_dir, wt, config)
+    name = config.get("ci_check_name", "").strip()
+    if not name:
+        print("no CI check configured; local checks are the gate")
+    while name:
+        result, report = wait_ci(wt, pr, name)
+        if result == "pass":
+            break
+        if result == "stuck":
+            escalate(run_dir, "CI did not reach pass.", report=report, stop=True)
+        print(f"  ci {name}: fail")
+        head = git(wt, "rev-parse", "HEAD")
+        ok, report = fix_loop(run_dir, wt, config, last, head, "CI failed:\n" + report, full, run_dir.name)
+        if not ok:
+            escalate(run_dir, "CI still fails after 3 tries and 1 on Opus.", report=report, stop=True)
+        copy_specs(run_dir, wt)
+        open_pr(run_dir, wt, config)
+    save_state(run_dir, status="done", phase=None)
+    print(f"done. PR {pr} is green. You merge.")
+
+
+# ---------- Run and resume ----------
+
+def code_group(steps):
+    return [s for s in steps if s["each"] == "milestone"]
+
+
+def milestone_loop(steps, run_dir, target, wt, config, resumed=False):
+    """For each milestone not yet coded: its spec, then its code. Returns "done" or "aborted"."""
+    group = code_group(steps)
+    state = load_state(run_dir)
+    for m in json.loads((run_dir / "milestones.json").read_text()):
+        if state.get("milestones", {}).get(m["id"]) == "coded":
+            continue
+        here = resumed and state.get("milestone") == m["id"]
+        for step in group:
+            if step["check"] == "code":
+                code_milestone(step, m, run_dir, wt, config, resumed=here and state.get("phase") == "code")
+            elif m["id"] not in load_state(run_dir).get("specs", {}):
+                save_state(run_dir, phase="spec", milestone=m["id"])
+                if spec_milestone(step, m, run_dir, wt or target, resumed=here) == "aborted":
+                    return "aborted"
+        state = load_state(run_dir)
+    return "done"
+
+
+def lock(run_dir):
+    path = run_dir / "run.lock"
+    if path.exists():
+        try:
+            pid = int(path.read_text())
+            os.kill(pid, 0)
+            if pid != os.getpid():
+                raise RuntimeError(f"run is in use by pid {pid}")
+        except (ValueError, ProcessLookupError):
+            pass
+    path.write_text(str(os.getpid()))
+
+
+def stopped_run(run_dir, how):
+    if how == "interrupted":
+        save_state(run_dir, stopped="interrupted")
+        print(f"\ninterrupted. continue with: agentflow resume {run_dir.name}")
+    else:
+        print(f"stopped. fix the cause, then: agentflow resume {run_dir.name}")
+    print(f"run cost so far: ${total_cost(run_dir):.2f}")
+
+
 def run(idea, target):
-    af = Path(target) / ".agentflow"
+    target = Path(target)
+    af = target / ".agentflow"
     if not af.exists():
         sys.exit("no .agentflow/ here: run `agentflow init` first")
     steps = load_pipeline(af / "pipeline.toml")
+    config = read_config(target)
+    coding = any(s["check"] == "code" for s in steps)
     run_dir = new_run_dir(af, idea)
+    if coding:
+        try:
+            preflight(target, run_dir, config)
+        except RuntimeError as e:
+            shutil.rmtree(run_dir)
+            sys.exit(f"error: {e}")
     (run_dir / "idea.md").write_text(idea.strip() + "\n")
-    set_status(run_dir, "planning")
+    save_state(run_dir, status="planning", specs={}, milestones={})
+    lock(run_dir)
     print(f"run: {run_dir}")
+    try:
+        return run_dir, plan_and_code(steps, run_dir, target, config, coding)
+    except (KeyboardInterrupt, EOFError):
+        stopped_run(run_dir, "interrupted")
+        raise SystemExit(130)
+    except Stop:
+        stopped_run(run_dir, "escalated")
+        raise SystemExit(1)
+    finally:
+        (run_dir / "run.lock").unlink(missing_ok=True)
 
-    for step in steps:
-        if step["each"] == "milestone":
-            result = run_milestones(step, run_dir, target)
-        else:
-            job = {"step": step, "out": step["output"], "milestone": None}
-            issues = run_step(job, run_dir, target)
-            if issues:
-                escalate(run_dir, job, issues)
-            result = "done"
-            if step["gate"] == "always" or issues:
-                result = gate(job, run_dir, target)
-            if result != "aborted":
-                set_status(run_dir, "specs")
-        if result == "aborted":
-            set_status(run_dir, "aborted")
-            print(f"aborted. run cost so far: ${total_cost(run_dir):.2f}")
-            return run_dir, "aborted"
-    set_status(run_dir, "ready")
+
+def plan_and_code(steps, run_dir, target, config, coding):
+    for step in [s for s in steps if not s["each"]]:
+        job = {"step": step, "out": step["output"], "milestone": None}
+        issues = run_step(job, run_dir, target)
+        if issues:
+            escalate(run_dir, f"`{job['out']}` still has blocking issues after its retry limit.", issues)
+        if step["gate"] == "always" or issues:
+            if gate(job, run_dir, target) == "aborted":
+                return finish_aborted(run_dir)
+    wt = None
+    if coding:
+        wt = make_worktree(target, run_dir, config)
+        save_state(run_dir, branch=f"af/{run_dir.name}", worktree=str(wt))
+    save_state(run_dir, status="ready")
+    if milestone_loop(steps, run_dir, target, wt, config) == "aborted":
+        return finish_aborted(run_dir)
+    if coding:
+        finish(run_dir, wt, config)
+        print(f"run cost so far: ${total_cost(run_dir):.2f}")
+        return "done"
     print(f"ready. run cost so far: ${total_cost(run_dir):.2f}")
-    return run_dir, "ready"
+    return "ready"
+
+
+def finish_aborted(run_dir):
+    save_state(run_dir, status="aborted")
+    print(f"aborted. run cost so far: ${total_cost(run_dir):.2f}")
+    return "aborted"
+
+
+def find_run(target, name):
+    af = Path(target) / ".agentflow"
+    run_dir = Path(name) if Path(name).is_dir() else af / "runs" / name
+    try:
+        state = json.loads((run_dir / "state.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        raise RuntimeError(f"no run {name}")
+    return run_dir.resolve(), state
+
+
+def resume(name, target):
+    target = Path(target)
+    try:
+        run_dir, state = find_run(target, name)
+        status = state.get("status")
+        if status == "planning":
+            raise RuntimeError("planning did not finish; start a new run")
+        if status == "aborted":
+            raise RuntimeError("run was aborted")
+        if status == "done":
+            print(f"already done: {state.get('pr_url')}")
+            return run_dir, "done"
+        wt = Path(state.get("worktree") or "")
+        if not state.get("worktree") or not wt.exists():
+            raise RuntimeError(f"worktree missing: {wt}")
+        if git(wt, "rev-parse", "--abbrev-ref", "HEAD", check=False) != state["branch"]:
+            raise RuntimeError(f"worktree is not on {state['branch']}")
+        lock(run_dir)
+    except RuntimeError as e:
+        sys.exit(f"error: {e}")
+    if state.get("stopped") == "escalated":
+        save_state(run_dir, retries=0)
+    save_state(run_dir, stopped=None, status=state["status"] if status != "escalated" else "coding")
+    steps = load_pipeline(target / ".agentflow" / "pipeline.toml")
+    config = read_config(target)
+    print(f"resume: phase {state.get('phase')}, milestone {state.get('milestone')} "
+          f"({', '.join(k for k, v in state.get('milestones', {}).items() if v == 'coded') or 'none'} coded)")
+    try:
+        if state.get("phase") not in ("pr", "ci"):
+            if milestone_loop(steps, run_dir, target, wt, config, resumed=True) == "aborted":
+                return run_dir, finish_aborted(run_dir)
+        finish(run_dir, wt, config, resumed=True)
+        print(f"run cost so far: ${total_cost(run_dir):.2f}")
+        return run_dir, "done"
+    except (KeyboardInterrupt, EOFError):
+        stopped_run(run_dir, "interrupted")
+        raise SystemExit(130)
+    except Stop:
+        stopped_run(run_dir, "escalated")
+        raise SystemExit(1)
+    finally:
+        (run_dir / "run.lock").unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -570,8 +1121,10 @@ def main(argv=None):
     c.add_argument("role")
     c.add_argument("--schema", help="path to a JSON schema for structured output")
     c.add_argument("--run", default=None, help="run directory for cost.jsonl")
-    r = sub.add_parser("run", help="plan an idea: overview, then a spec per milestone")
+    r = sub.add_parser("run", help="plan an idea, then code it and open a PR")
     r.add_argument("idea")
+    s = sub.add_parser("resume", help="continue a stopped run")
+    s.add_argument("run")
     args = parser.parse_args(argv)
 
     if args.cmd == "init":
@@ -583,10 +1136,13 @@ def main(argv=None):
         except AgentError as e:
             sys.exit(f"error: {e}")
         print(json.dumps(result, indent=2) if isinstance(result, dict) else result)
-    elif args.cmd == "run":
+    else:
         try:
-            run(args.idea, Path.cwd())
-        except AgentError as e:
+            if args.cmd == "run":
+                run(args.idea, Path.cwd())
+            else:
+                resume(args.run, Path.cwd())
+        except (AgentError, RuntimeError) as e:
             sys.exit(f"error: {e}")
 
 

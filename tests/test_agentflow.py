@@ -45,13 +45,15 @@ def test_init_creates_files_and_keeps_edits(tmp_path):
 
 def test_default_pipeline_loads():
     steps = agentflow.load_pipeline(agentflow.HOME / "pipeline.toml")
-    assert [s["role"] for s in steps] == ["planner", "spec-writer"]
+    assert [s["role"] for s in steps] == ["planner", "spec-writer", "coder"]
+    assert steps[2]["check"] == "code" and "specs/{id}.md" in steps[2]["inputs"]
     assert steps[0]["critic"] == steps[1]["critic"] == "plan-critic"
     assert steps[1]["each"] == "milestone" and steps[1]["gate"] == "auto"
     for step in steps:
         assert (agentflow.HOME / "agents" / f"af-{step['role']}.md").exists()
         if step["critic"]:
             assert (agentflow.HOME / "agents" / f"af-{step['critic']}.md").exists()
+    assert len(steps) == 3
 
 
 def test_pipeline_fills_defaults_and_rejects_missing_keys(tmp_path):
@@ -156,3 +158,35 @@ def test_critic_prompt_scopes_by_document_type():
     assert "Work that other milestones own is not missing" in text
     assert "task rules do not apply" in text
     assert "planned" in text
+
+
+def test_coder_command_has_permission_flags_and_session(tmp_path, fake):
+    args = fake(result(session_id="new-id"))
+    session = {"id": "old-id"}
+    agentflow.call("coder", "x", tmp_path, session=session, model="opus")
+    argv = json.loads(args.read_text())["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+    assert "Bash" in argv[argv.index("--allowedTools") + 1].split(",")
+    assert argv[argv.index("--resume") + 1] == "old-id"
+    assert argv[argv.index("--model") + 1] == "opus"
+    assert "--no-session-persistence" not in argv
+    assert session["id"] == "new-id"
+
+
+def test_planning_command_has_no_permission_flags(tmp_path, fake):
+    args = fake(result())
+    agentflow.call("planner", "x", tmp_path)
+    argv = json.loads(args.read_text())["argv"]
+    for flag in ("--permission-mode", "--allowedTools", "--resume", "--model"):
+        assert flag not in argv
+    assert "--no-session-persistence" in argv
+
+
+def test_new_session_uses_session_id_and_error_keeps_subtype(tmp_path, fake):
+    args = fake(result(session_id="s9", subtype="error_max_turns", is_error=True))
+    session = {"id": "s9", "new": True}
+    with pytest.raises(agentflow.AgentError) as e:
+        agentflow.call("coder", "x", tmp_path, session=session)
+    argv = json.loads(args.read_text())["argv"]
+    assert e.value.subtype == "error_max_turns" and session["id"] == "s9"
+    assert argv[argv.index("--session-id") + 1] == "s9" and "--resume" not in argv
