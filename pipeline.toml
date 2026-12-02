@@ -1,0 +1,7 @@
+# Ordered planning steps. Adding a role = a new agents/af-<role>.md + a step here.
+[[step]]
+role = "planner"
+inputs = ["idea.md"]
+output = "spec.md"
+critic = "plan-critic"
+cap = 2
