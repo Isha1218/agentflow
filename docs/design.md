@@ -10,7 +10,7 @@ Each agent is one file in `agents/`. Its settings (model, tools, turn limit) liv
 |---|---|---|---|---|
 | planner | Opus | read code | the idea | overview: goals, architecture, milestones |
 | spec-writer | Opus | read code | overview, earlier specs, code so far | a spec for one milestone |
-| critic | Sonnet | read only | the overview or a spec | yes, or no with a list of problems |
+| critic | Sonnet | read only | the overview or a spec, labelled so it knows which | yes, or no with a list of problems |
 | coder | Sonnet (Opus if hard) | edit, run commands | one task and its spec | commits, plus any decisions it made |
 | code critic | Sonnet | read, see the diff | the diff, the task, its spec | yes, or no with a list of problems |
 | research, architect, writer | Sonnet / Opus | read, search the web | the idea | notes merged into the overview (M5, `--deep` only) |
@@ -103,7 +103,8 @@ your-repo/.agentflow/
   pipeline.toml    which agents run, in what order
   decisions.md     choices and lessons, shared across runs
   runs/<date>-<idea>/       not committed
-    idea.md  overview.md  specs/  verdicts/
+    idea.md  overview.md  milestones.json
+    specs/<id>.md  specs/<id>.tasks.json  verdicts/
     state.json  cost.jsonl  escalation.md
 your-repo/docs/specs/<run>/    committed copy of each spec
 ```
@@ -121,7 +122,7 @@ Adding an agent means a new file in `agents/` and a line in `pipeline.toml`. No 
 ## Cost
 
 - Every call is logged in `cost.jsonl` with its model and estimated cost.
-- Planning a small idea costs about $0.15 to $0.30.
+- Planning a small idea costs about $0.40: overview plus two milestone specs (M2 real run).
 - Each milestone spec adds about $0.15.
 - There is no spending cap. Retry limits stop runaway runs.
 
@@ -144,7 +145,7 @@ Also: `/code-review` works headless but costs about 7× our critic. We decide on
 |---|---|
 | M0 | One agent call returns valid JSON and logs its cost. **Done.** |
 | M1 | One command turns an idea into a spec you can approve. **Done.** |
-| M2 | An approved overview leads to a milestone spec that goes ahead on its own when clean, and stops for you when it changes the overview. Writing checks run. |
+| M2 | An approved overview leads to a milestone spec that goes ahead on its own when clean, and stops for you when it changes the overview. Writing checks run. **Done.** |
 | M3 | Each milestone becomes a green PR. Failing tests never count as done. Coder decisions land in the spec. |
 | M4 | A 3-task milestone ends as one PR. Merge conflicts are fixed or escalated, never left for you. |
 | M5 | `--deep` adds research and architecture. A second run uses what the first learned. |
@@ -153,8 +154,8 @@ Also: `/code-review` works headless but costs about 7× our critic. We decide on
 
 The same way it builds things:
 
-1. Write `docs/specs/mN.md` first. From M2 on, agentflow drafts it.
-2. You approve it. Then the code is written.
+1. agentflow drafts `docs/specs/mN.md` first, on its own repo.
+2. If the critic is happy and the overview is unchanged, coding starts. Otherwise you decide.
 3. The PR maps each change to a spec section.
 4. A decision made while coding goes into the spec, in the same PR.
 

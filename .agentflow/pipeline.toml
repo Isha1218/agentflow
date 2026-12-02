@@ -1,0 +1,19 @@
+# Planning steps, in order. Adding a role = a new agents/af-<role>.md + a step here.
+# check: script checks for "overview" or "spec". each = "milestone": once per milestone.
+# gate: "always" waits for you; "auto" goes ahead when the critic is OK and the overview is unchanged.
+
+[[step]]
+role = "planner"
+inputs = ["idea.md"]
+output = "overview.md"
+critic = "plan-critic"
+check = "overview"
+
+[[step]]
+role = "spec-writer"
+inputs = ["idea.md", "overview.md"]
+output = "specs/{id}.md"
+critic = "plan-critic"
+check = "spec"
+each = "milestone"
+gate = "auto"

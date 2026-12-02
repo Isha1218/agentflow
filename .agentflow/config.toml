@@ -1,0 +1,4 @@
+test_cmd = "python3 -m pytest -q tests"
+lint_cmd = ""
+ci_check_name = "pytest"
+max_parallel = 3

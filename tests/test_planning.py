@@ -7,23 +7,26 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import agentflow
 
-GOOD_TASKS = [{"id": "t1", "title": "a", "deps": [], "hard": False, "test": "run it"},
-              {"id": "t2", "title": "b", "deps": ["t1"], "hard": True, "test": "run it"}]
-
-
-def spec(tasks=GOOD_TASKS, raw=None):
-    body = raw if raw is not None else json.dumps(tasks)
-    return f"## Plan\nx\n\n## Architecture\ny\n\n## Tasks\n```json\n{body}\n```\n"
-
-
+MS = [{"id": "m1", "title": "first", "done": "it works"}, {"id": "m2", "title": "second", "done": "it works"}]
+TASKS = [{"id": "t1", "title": "a", "deps": [], "hard": False, "section": "Behavior", "test": "run it"}]
 PASS = {"verdict": "pass", "blocking": [], "nits": []}
-BLOCK = {"verdict": "block", "blocking": [{"where": "Plan", "issue": "missing", "fix": "add"}], "nits": []}
+BLOCK = {"verdict": "block", "blocking": [{"where": "Goals", "issue": "missing", "fix": "add"}], "nits": []}
+
+
+def overview(ms=MS, raw=None):
+    body = raw if raw is not None else json.dumps(ms)
+    return f"## Goals\nBuild it.\n\n## Architecture\nOne file.\n\n## Milestones\n```json\n{body}\n```\n"
+
+
+def spec(changes="None", tasks=TASKS):
+    parts = "".join(f"## {h}\nShort.\n\n" for h in agentflow.SPEC_HEADINGS if h not in ("Overview changes", "Tasks"))
+    return parts + f"## Overview changes\n{changes}\n\n## Tasks\n```json\n{json.dumps(tasks)}\n```\n"
 
 
 @pytest.fixture
 def agents(monkeypatch):
     """Script agent replies per role; record every call."""
-    script = {"planner": [], "plan-critic": []}
+    script = {"planner": [], "spec-writer": [], "plan-critic": []}
     calls = []
 
     def fake_call(role, prompt, run_dir, schema=None, cwd=None):
@@ -42,115 +45,207 @@ def target(tmp_path):
 
 def answers(monkeypatch, *replies):
     it = iter(replies)
-    monkeypatch.setattr("builtins.input", lambda _: next(it))
+
+    def fake_input(_):
+        try:
+            return next(it)
+        except StopIteration:
+            raise EOFError
+    monkeypatch.setattr("builtins.input", fake_input)
 
 
 def roles(calls):
     return [c[0] for c in calls]
 
 
-# ----- extract_tasks -----
-
-def test_extract_tasks_ok():
-    assert agentflow.extract_tasks(spec()) == (GOOD_TASKS, [])
+def state(run_dir):
+    return json.loads((run_dir / "state.json").read_text())
 
 
-@pytest.mark.parametrize("text, msg", [
-    ("## Plan\nno tasks", "no '## Tasks'"),
-    (spec(raw="{nope"), "does not parse"),
-    (spec(raw="[]"), "non-empty"),
-    (spec([{**GOOD_TASKS[0], "test": " "}]), "'test' is empty"),
-    (spec([{**GOOD_TASKS[0], "deps": ["zz"]}]), "unknown dep"),
-    (spec([GOOD_TASKS[0], GOOD_TASKS[0]]), "unique"),
-    (spec([{**GOOD_TASKS[0], "hard": "no"}]), "'hard' must be a bool"),
-    (spec([{**GOOD_TASKS[0], "deps": ["t2"]}, GOOD_TASKS[1]]), "cycle"),
-    (spec([{**GOOD_TASKS[0], "deps": ["t1"]}]), "cycle"),
-])
-def test_extract_tasks_errors(text, msg):
-    tasks, errors = agentflow.extract_tasks(text)
-    assert tasks is None and any(msg in e for e in errors), errors
+def happy(script, n_specs=2):
+    script["planner"] = [overview()]
+    script["spec-writer"] = [spec() for _ in range(n_specs)]
+    script["plan-critic"] = [PASS] * (1 + n_specs)
 
 
-# ----- critic loop -----
+# ----- the main flow -----
 
-def test_pass_first_round_then_approve(target, agents, monkeypatch):
+def test_overview_then_clean_specs_go_ahead(target, agents, monkeypatch, capsys):
     script, calls = agents
-    script["planner"] = [spec()]
-    script["plan-critic"] = [PASS]
+    happy(script)
     answers(monkeypatch, "approve")
     run_dir, status = agentflow.run("build a thing", target)
-    assert status == "approved"
-    assert roles(calls) == ["planner", "plan-critic"]
-    assert json.loads((run_dir / "tasks.json").read_text()) == GOOD_TASKS
-    assert json.loads((run_dir / "state.json").read_text()) == {"status": "approved"}
-    assert "build a thing" in calls[0][1]
-    assert not (run_dir / "escalation.md").exists()
+    assert status == "ready"
+    assert roles(calls) == ["planner", "plan-critic", "spec-writer", "plan-critic", "spec-writer", "plan-critic"]
+    assert state(run_dir) == {"status": "ready", "specs": {"m1": "auto", "m2": "auto"}}
+    assert json.loads((run_dir / "milestones.json").read_text()) == MS
+    assert json.loads((run_dir / "specs" / "m1.tasks.json").read_text()) == TASKS
+    out = capsys.readouterr().out
+    assert "m1: first" in out and "spec m2: critic OK, no overview changes. Going ahead." in out
 
 
-def test_block_then_revise_then_pass(target, agents, monkeypatch):
+def test_spec_with_overview_change_stops_at_spec_gate(target, agents, monkeypatch, capsys):
     script, calls = agents
-    script["planner"] = [spec(), spec()]
-    script["plan-critic"] = [BLOCK, PASS]
-    answers(monkeypatch, "approve")
-    run_dir, _ = agentflow.run("idea", target)
-    assert roles(calls) == ["planner", "plan-critic", "planner", "plan-critic"]
-    assert '"missing"' in calls[2][1]  # blocking list reaches the planner
-    assert len(list((run_dir / "verdicts").iterdir())) == 2
-    assert not (run_dir / "escalation.md").exists()
-
-
-def test_cap_reached_escalates_before_gate(target, agents, monkeypatch, capsys):
-    script, calls = agents
-    script["planner"] = [spec(), spec()]
-    script["plan-critic"] = [BLOCK, BLOCK]
-    answers(monkeypatch, "abort")
+    happy(script, 1)
+    script["planner"] = [overview(MS[:1])]
+    script["spec-writer"] = [spec("Version moves to pyproject.toml.")]
+    answers(monkeypatch, "approve", "approve")
     run_dir, status = agentflow.run("idea", target)
-    assert roles(calls) == ["planner", "plan-critic", "planner", "plan-critic"]  # cap 2: no 3rd critic
-    assert "missing" in (run_dir / "escalation.md").read_text()
-    assert "\a" in capsys.readouterr().out
+    assert status == "ready"
+    assert state(run_dir)["specs"] == {"m1": "approved"}
+    assert "changes the overview" in capsys.readouterr().out
+    text = (run_dir / "overview.md").read_text()
+    assert "## Approved changes" in text and "Version moves to pyproject.toml." in text
+
+
+def test_spec_critic_still_no_escalates_then_spec_gate(target, agents, monkeypatch):
+    script, calls = agents
+    script["planner"] = [overview(MS[:1])]
+    script["spec-writer"] = [spec(), spec()]
+    script["plan-critic"] = [PASS, BLOCK, BLOCK]
+    answers(monkeypatch, "approve", "approve")
+    run_dir, status = agentflow.run("idea", target)
+    assert (run_dir / "escalation.md").exists()
+    assert state(run_dir)["specs"] == {"m1": "approved"}
+
+
+def test_abort_at_spec_gate_stops_later_specs(target, agents, monkeypatch):
+    script, calls = agents
+    script["planner"] = [overview()]
+    script["spec-writer"] = [spec("Big change.")]
+    script["plan-critic"] = [PASS, PASS]
+    answers(monkeypatch, "approve", "abort")
+    run_dir, status = agentflow.run("idea", target)
+    assert status == "aborted" and state(run_dir)["status"] == "aborted"
+    assert roles(calls).count("spec-writer") == 1
+
+
+def test_abort_at_overview_gate(target, agents, monkeypatch):
+    script, calls = agents
+    script["planner"] = [overview()]
+    script["plan-critic"] = [PASS]
+    answers(monkeypatch, "abort")
+    _, status = agentflow.run("idea", target)
+    assert status == "aborted" and "spec-writer" not in roles(calls)
+
+
+# ----- broken milestones -----
+
+def test_invalid_milestones_refuse_approve_until_edit_fixes_them(target, agents, monkeypatch, capsys):
+    script, calls = agents
+    script["planner"] = [overview(raw="{nope")] * 3 + [overview(MS[:1])]
+    script["plan-critic"] = [PASS, PASS]
+    script["spec-writer"] = [spec()]
+    answers(monkeypatch, "approve", "edit fix the json", "approve")
+    run_dir, status = agentflow.run("idea", target)
+    out = capsys.readouterr().out
+    assert "cannot approve: milestones are invalid" in out
+    assert status == "ready"
+    assert roles(calls)[:3] == ["planner"] * 3  # no critic while the JSON is broken
+
+
+def test_edit_that_breaks_milestones_deletes_the_list(target, agents, monkeypatch, capsys):
+    script, calls = agents
+    script["planner"] = [overview(), overview(raw="[]"), overview(raw="[]"), overview(raw="[]")]
+    script["plan-critic"] = [PASS]
+    answers(monkeypatch, "edit drop milestones", "approve", "abort")
+    run_dir, status = agentflow.run("idea", target)
+    assert not (run_dir / "milestones.json").exists()
+    assert "cannot approve" in capsys.readouterr().out
     assert status == "aborted"
 
 
-def test_bad_tasks_fixed_before_critic_sees_spec(target, agents, monkeypatch):
+# ----- what agents see -----
+
+def test_later_spec_sees_earlier_spec_overview_and_milestone(target, agents, monkeypatch):
     script, calls = agents
-    script["planner"] = [spec(raw="{nope"), spec()]
-    script["plan-critic"] = [PASS]
+    happy(script)
     answers(monkeypatch, "approve")
     agentflow.run("idea", target)
-    assert roles(calls) == ["planner", "planner", "plan-critic"]
-    assert "does not parse" in calls[1][1]
+    m2_prompt = [p for r, p in calls if r == "spec-writer"][1]
+    assert "# Earlier specs (planned, not built)" in m2_prompt and "## Spec m1" in m2_prompt
+    assert "## Goals" in m2_prompt and '"id": "m2"' in m2_prompt
+    m1_prompt = [p for r, p in calls if r == "spec-writer"][0]
+    assert "Earlier specs" not in m1_prompt
 
 
-def test_tasks_never_valid_escalates_without_critic(target, agents, monkeypatch):
+def test_prompts_get_writing_rules_and_critic_labels(target, agents, monkeypatch):
     script, calls = agents
-    script["planner"] = [spec(raw="{nope")] * 3
+    happy(script, 1)
+    script["planner"] = [overview(MS[:1])]
+    answers(monkeypatch, "approve")
+    agentflow.run("idea", target)
+    critic_prompts = [p for r, p in calls if r == "plan-critic"]
+    assert "# Overview to review" in critic_prompts[0]
+    assert "# Spec to review: m1" in critic_prompts[1] and "## Goals" in critic_prompts[1]
+    assert "# Writing rules" in calls[0][1]
+    assert "# Writing rules" not in critic_prompts[0]
+
+
+def test_empty_repo_is_stated(target, agents, monkeypatch):
+    script, calls = agents
+    script["planner"] = [overview()]
+    script["plan-critic"] = [PASS]
     answers(monkeypatch, "abort")
-    run_dir, _ = agentflow.run("idea", target)
-    assert "plan-critic" not in roles(calls)
-    assert "does not parse" in (run_dir / "escalation.md").read_text()
+    agentflow.run("idea", target)
+    assert all("# Repo: empty" in p for _, p in calls)
 
 
-# ----- gate -----
-
-def test_gate_edit_revises_and_rechecks(target, agents, monkeypatch):
+def test_non_empty_repo_lists_files(target, agents, monkeypatch):
+    (target / "app.py").write_text("x")
     script, calls = agents
-    script["planner"] = [spec(), spec()]
+    script["planner"] = [overview()]
+    script["plan-critic"] = [PASS]
+    answers(monkeypatch, "abort")
+    agentflow.run("idea", target)
+    assert "1 files. Top level: app.py" in calls[0][1]
+
+
+# ----- script checks before the critic -----
+
+def test_long_overview_is_fixed_before_critic(target, agents, monkeypatch):
+    script, calls = agents
+    wordy = overview().replace("Build it.", "Build it. " * 300)
+    script["planner"] = [wordy, overview()]
+    script["plan-critic"] = [PASS]
+    answers(monkeypatch, "abort")
+    agentflow.run("idea", target)
+    assert roles(calls) == ["planner", "planner", "plan-critic"]
+    assert "words of prose" in calls[1][1]
+
+
+def test_missing_spec_heading_is_fixed_before_critic(target, agents, monkeypatch):
+    script, calls = agents
+    script["planner"] = [overview(MS[:1])]
+    script["spec-writer"] = [spec().replace("## Edge cases", "## Edgy"), spec()]
     script["plan-critic"] = [PASS, PASS]
-    answers(monkeypatch, "hmm", "edit use sqlite", "approve")
-    _, status = agentflow.run("idea", target)
-    assert status == "approved"
-    assert roles(calls) == ["planner", "plan-critic", "planner", "plan-critic"]
-    assert "use sqlite" in calls[2][1]
+    answers(monkeypatch, "approve")
+    agentflow.run("idea", target)
+    assert roles(calls) == ["planner", "plan-critic", "spec-writer", "spec-writer", "plan-critic"]
+    assert "missing required heading '## Edge cases'" in calls[3][1]
 
 
-def test_gate_edit_blocked_escalates_and_asks_again(target, agents, monkeypatch):
+# ----- M1 known gaps -----
+
+def test_same_minute_run_gets_suffix(target, agents, monkeypatch):
     script, calls = agents
-    script["planner"] = [spec(), spec()]
-    script["plan-critic"] = [PASS, BLOCK]
-    answers(monkeypatch, "edit drop tests", "approve")
+    script["planner"] = [overview(), overview()]
+    script["plan-critic"] = [PASS, PASS]
+    answers(monkeypatch, "abort", "abort")
+    fixed = agentflow.datetime.datetime(2026, 1, 1, 9, 0)
+    monkeypatch.setattr(agentflow.datetime, "datetime", type("D", (), {"now": staticmethod(lambda: fixed)}))
+    a, _ = agentflow.run("same idea", target)
+    b, _ = agentflow.run("same idea", target)
+    assert b.name == a.name + "-2"
+
+
+def test_eof_at_gate_aborts(target, agents, monkeypatch, capsys):
+    script, calls = agents
+    script["planner"] = [overview()]
+    script["plan-critic"] = [PASS]
+    answers(monkeypatch)
     run_dir, status = agentflow.run("idea", target)
-    assert (run_dir / "escalation.md").exists()
-    assert status == "approved"
+    assert status == "aborted" and "abort (no input)" in capsys.readouterr().out
 
 
 def test_run_requires_init(tmp_path):
@@ -158,26 +253,15 @@ def test_run_requires_init(tmp_path):
         agentflow.run("idea", tmp_path)
 
 
-def test_slugify():
-    assert agentflow.slugify("Add a Dark-mode toggle to settings page!") == "add-a-dark-mode-toggle"
-    assert agentflow.slugify("!!!") == "run"
-
-
 def test_cli_run(target, agents, monkeypatch):
     script, calls = agents
-    script["planner"] = [spec()]
-    script["plan-critic"] = [PASS]
+    happy(script)
     answers(monkeypatch, "approve")
     monkeypatch.chdir(target)
     agentflow.main(["run", "an idea"])
-    assert roles(calls) == ["planner", "plan-critic"]
+    assert roles(calls)[0] == "planner"
 
 
-def test_gate_lists_tasks(target, agents, monkeypatch, capsys):
-    script, _ = agents
-    script["planner"] = [spec()]
-    script["plan-critic"] = [PASS]
-    answers(monkeypatch, "approve")
-    agentflow.run("idea", target)
-    out = capsys.readouterr().out
-    assert "t1: a" in out and "t2 [hard]: b (after t1)" in out
+def test_slugify():
+    assert agentflow.slugify("Add a Dark-mode toggle to settings page!") == "add-a-dark-mode-toggle"
+    assert agentflow.slugify("!!!") == "run"
