@@ -45,8 +45,9 @@ def test_init_creates_files_and_keeps_edits(tmp_path):
 
 def test_default_pipeline_loads():
     steps = agentflow.load_pipeline(agentflow.HOME / "pipeline.toml")
-    assert steps[0]["role"] == "planner"
-    assert steps[0]["critic"] == "plan-critic"
+    assert [s["role"] for s in steps] == ["planner", "spec-writer"]
+    assert steps[0]["critic"] == steps[1]["critic"] == "plan-critic"
+    assert steps[1]["each"] == "milestone" and steps[1]["gate"] == "auto"
     for step in steps:
         assert (agentflow.HOME / "agents" / f"af-{step['role']}.md").exists()
         if step["critic"]:
@@ -56,7 +57,8 @@ def test_default_pipeline_loads():
 def test_pipeline_fills_defaults_and_rejects_missing_keys(tmp_path):
     p = tmp_path / "p.toml"
     p.write_text('[[step]]\nrole = "x"\noutput = "y.md"\n')
-    assert agentflow.load_pipeline(p)[0] == {"role": "x", "output": "y.md", "inputs": [], "critic": None, "cap": 2}
+    assert agentflow.load_pipeline(p)[0] == {"role": "x", "output": "y.md", "inputs": [], "critic": None, "cap": 2,
+                                             "check": None, "each": None, "gate": "always"}
     p.write_text('[[step]]\nrole = "x"\n')
     with pytest.raises(ValueError, match="output"):
         agentflow.load_pipeline(p)
@@ -122,3 +124,35 @@ def test_critics_can_return_structured_output():
             text = (agentflow.HOME / "agents" / f"af-{step['critic']}.md").read_text()
             tools = re.search(r"^tools:(.*)$", text, re.MULTILINE).group(1)
             assert "StructuredOutput" in tools
+
+
+@pytest.mark.parametrize("body, msg", [
+    ('role = "x"\noutput = "y"\nextract_tasks = true', "unknown key 'extract_tasks': delete .agentflow/pipeline.toml"),
+    ('role = "x"\noutput = "y"\ncheck = "nope"', "check must be"),
+    ('role = "x"\noutput = "y"\neach = "task"', "each must be"),
+    ('role = "x"\noutput = "y"\ngate = "never"', "gate must be"),
+])
+def test_pipeline_rejects_bad_keys(tmp_path, body, msg):
+    p = tmp_path / "p.toml"
+    p.write_text("[[step]]\n" + body + "\n")
+    with pytest.raises(ValueError, match=re.escape(msg)):
+        agentflow.load_pipeline(p)
+
+
+def agent_text(role):
+    return (agentflow.HOME / "agents" / f"af-{role}.md").read_text()
+
+
+def test_spec_writer_agent():
+    assert agentflow.max_turns("spec-writer")
+    assert "planned, not built" in agent_text("spec-writer")
+    for h in agentflow.SPEC_HEADINGS:
+        assert f"## {h}" in agent_text("spec-writer")
+
+
+def test_critic_prompt_scopes_by_document_type():
+    text = agent_text("plan-critic")
+    assert "# Overview to review" in text and "# Spec to review: <id>" in text
+    assert "Work that other milestones own is not missing" in text
+    assert "task rules do not apply" in text
+    assert "planned" in text

@@ -4,7 +4,7 @@ You describe a change. agentflow plans it, writes the code, tests it, and hands 
 
 You step in twice: to approve the plan, and to merge the result.
 
-**Status:** the planning part works (M0, M1). Coding is next.
+**Status:** planning works: an overview, then a spec per milestone (M0–M2). Coding is next.
 
 ## How it works
 
@@ -69,8 +69,8 @@ agentflow run "add a --version flag"
 |---|---|---|
 | M0 | Run one agent headless, log its cost | done |
 | M1 | Planner, critic, your approval | done |
-| M2 | Overview + a spec per milestone | next |
-| M3 | One coder, tests must pass, one PR | |
+| M2 | Overview + a spec per milestone | done |
+| M3 | One coder, tests must pass, one PR | next |
 | M4 | Coders in parallel, code critic | |
 | M5 | Research and architect agents, memory | |
 
