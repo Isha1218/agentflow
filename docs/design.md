@@ -11,7 +11,7 @@ Each agent is one file in `agents/`. Its settings (model, tools, turn limit) liv
 | planner | Opus | read code | the idea | overview: goals, architecture, milestones |
 | spec-writer | Opus | read code | overview, earlier specs, code so far | a spec for one milestone |
 | critic | Sonnet | read only | the overview or a spec, labelled so it knows which | yes, or no with a list of problems |
-| coder | Sonnet (Opus if hard) | edit, run commands | one task and its spec | commits, plus any decisions it made |
+| coder | Sonnet (Opus on the last try) | edit, run commands, in its own worktree | the milestone's spec and tasks | commits, plus any decisions it made |
 | code critic | Sonnet | read, see the diff | the diff, the task, its spec | yes, or no with a list of problems |
 | research, architect, writer | Sonnet / Opus | read, search the web | the idea | notes merged into the overview (M5, `--deep` only) |
 
@@ -66,8 +66,21 @@ flowchart LR
 - A merge needs CI and the critic to approve the **same** commit. The script checks this.
 - CI must report exactly `pass`. A check that merely exists does not count.
 - If CI never reports within 15 minutes, the script stops and asks you.
+- The whole CI phase shares one retry budget, so CI can never loop forever.
 
 Branch names, worktree order, and how `resume` works are decided in each milestone's spec.
+
+## Stopping and resuming
+
+`agentflow resume <run>` continues a run that stopped. It skips finished milestones.
+
+| How it stopped | What resume does |
+|---|---|
+| You pressed Ctrl-C | Continues where it was. Retries used so far still count. |
+| It escalated | You fix the cause first. Resume then gets a fresh retry budget. |
+| You fixed the code yourself | If the checks now pass, no agent is called. |
+
+The coder's session id is saved before each call, so even an interrupted coder picks up where it was.
 
 ## Retry limits
 
@@ -99,14 +112,15 @@ These arrive with the overview and spec writers in M2.
 
 ```
 your-repo/.agentflow/
-  config.toml      test command, lint command, CI check name
+  config.toml      test command, lint command, CI check name, base branch
   pipeline.toml    which agents run, in what order
   decisions.md     choices and lessons, shared across runs
   runs/<date>-<idea>/       not committed
     idea.md  overview.md  milestones.json
-    specs/<id>.md  specs/<id>.tasks.json  verdicts/
-    state.json  cost.jsonl  escalation.md
-your-repo/docs/specs/<run>/    committed copy of each spec
+    specs/<id>.md  specs/<id>.tasks.json  verdicts/  code/<id>.md
+    state.json  cost.jsonl  escalation.md  pr_body.md
+your-repo-af/<run>/            the worktree, on branch af/<run>
+your-repo/docs/specs/<run>/    copy of each spec, committed on the branch
 ```
 
 ## Why a Python script runs it
@@ -136,6 +150,8 @@ Some agent settings don't work when an agent runs headless:
 | maxTurns | no | the script passes `--max-turns` instead |
 | omitClaudeMd | no | dropped; the project's CLAUDE.md always loads |
 | JSON output | only if `StructuredOutput` is in the agent's tools | added to critics |
+| permissionMode | no | the script passes `--permission-mode` and `--allowedTools` from the agent file |
+| `--session-id` | yes | agentflow picks the coder's session id, so it can always resume it |
 
 Also: `/code-review` works headless but costs about 7× our critic. We decide on it in M4.
 
@@ -146,7 +162,7 @@ Also: `/code-review` works headless but costs about 7× our critic. We decide on
 | M0 | One agent call returns valid JSON and logs its cost. **Done.** |
 | M1 | One command turns an idea into a spec you can approve. **Done.** |
 | M2 | An approved overview leads to a milestone spec that goes ahead on its own when clean, and stops for you when it changes the overview. Writing checks run. **Done.** |
-| M3 | Each milestone becomes a green PR. Failing tests never count as done. Coder decisions land in the spec. |
+| M3 | All milestones become one green PR. Failing tests never count as done. Coder decisions land in the spec. `resume` continues a stopped run. **Done.** |
 | M4 | A 3-task milestone ends as one PR. Merge conflicts are fixed or escalated, never left for you. |
 | M5 | `--deep` adds research and architecture. A second run uses what the first learned. |
 

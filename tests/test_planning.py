@@ -37,9 +37,29 @@ def agents(monkeypatch):
     return script, calls
 
 
+PLANNING_ONLY = """
+[[step]]
+role = "planner"
+inputs = ["idea.md"]
+output = "overview.md"
+critic = "plan-critic"
+check = "overview"
+
+[[step]]
+role = "spec-writer"
+inputs = ["idea.md", "overview.md"]
+output = "specs/{id}.md"
+critic = "plan-critic"
+check = "spec"
+each = "milestone"
+gate = "auto"
+"""
+
+
 @pytest.fixture
 def target(tmp_path):
     agentflow.init(tmp_path)
+    (tmp_path / ".agentflow" / "pipeline.toml").write_text(PLANNING_ONLY)
     return tmp_path
 
 
@@ -77,7 +97,8 @@ def test_overview_then_clean_specs_go_ahead(target, agents, monkeypatch, capsys)
     run_dir, status = agentflow.run("build a thing", target)
     assert status == "ready"
     assert roles(calls) == ["planner", "plan-critic", "spec-writer", "plan-critic", "spec-writer", "plan-critic"]
-    assert state(run_dir) == {"status": "ready", "specs": {"m1": "auto", "m2": "auto"}}
+    assert state(run_dir)["status"] == "ready"
+    assert state(run_dir)["specs"] == {"m1": "auto", "m2": "auto"}
     assert json.loads((run_dir / "milestones.json").read_text()) == MS
     assert json.loads((run_dir / "specs" / "m1.tasks.json").read_text()) == TASKS
     out = capsys.readouterr().out
@@ -239,13 +260,17 @@ def test_same_minute_run_gets_suffix(target, agents, monkeypatch):
     assert b.name == a.name + "-2"
 
 
-def test_eof_at_gate_aborts(target, agents, monkeypatch, capsys):
+def test_eof_at_gate_interrupts_not_aborts(target, agents, monkeypatch, capsys):
     script, calls = agents
     script["planner"] = [overview()]
     script["plan-critic"] = [PASS]
     answers(monkeypatch)
-    run_dir, status = agentflow.run("idea", target)
-    assert status == "aborted" and "abort (no input)" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as e:
+        agentflow.run("idea", target)
+    assert e.value.code == 130
+    run_dir = next((target / ".agentflow" / "runs").iterdir())
+    assert state(run_dir)["stopped"] == "interrupted" and state(run_dir)["status"] != "aborted"
+    assert "agentflow resume" in capsys.readouterr().out
 
 
 def test_run_requires_init(tmp_path):

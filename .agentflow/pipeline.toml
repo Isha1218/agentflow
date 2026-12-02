@@ -17,3 +17,10 @@ critic = "plan-critic"
 check = "spec"
 each = "milestone"
 gate = "auto"
+
+[[step]]
+role = "coder"
+inputs = ["overview.md", "specs/{id}.md", "specs/{id}.tasks.json"]
+output = "code/{id}.md"
+check = "code"
+each = "milestone"
