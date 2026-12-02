@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "block"]},
+    "blocking": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "where": {"type": "string"},
+          "issue": {"type": "string"},
+          "fix": {"type": "string"}
+        },
+        "required": ["where", "issue", "fix"]
+      }
+    },
+    "nits": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["verdict", "blocking", "nits"]
+}

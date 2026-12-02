@@ -1,0 +1,124 @@
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import agentflow
+
+FAKE = Path(__file__).resolve().parent / "fake_claude.py"
+SCHEMA = Path(__file__).resolve().parent.parent / "schemas" / "verdict.json"
+
+
+def result(**kw):
+    out = {"type": "result", "subtype": "success", "is_error": False, "result": "hello",
+           "total_cost_usd": 0.01, "num_turns": 1, "session_id": "s1",
+           "modelUsage": {"claude-sonnet-5-5": {}}}
+    out.update(kw)
+    return json.dumps(out)
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    args = tmp_path / "args.json"
+    monkeypatch.setenv("AGENTFLOW_CLAUDE", str(FAKE))
+    monkeypatch.setenv("FAKE_ARGS", str(args))
+
+    def set_out(text):
+        monkeypatch.setenv("FAKE_OUT", text)
+        return args
+    return set_out
+
+
+def test_init_creates_files_and_keeps_edits(tmp_path):
+    af = agentflow.init(tmp_path)
+    for name in ("config.toml", "pipeline.toml", "decisions.md", ".gitignore"):
+        assert (af / name).exists()
+    assert (af / "runs").is_dir()
+    assert (af / ".gitignore").read_text() == "runs/\n"
+    (af / "decisions.md").write_text("mine")
+    agentflow.init(tmp_path)
+    assert (af / "decisions.md").read_text() == "mine"
+
+
+def test_default_pipeline_loads():
+    steps = agentflow.load_pipeline(agentflow.HOME / "pipeline.toml")
+    assert steps[0]["role"] == "planner"
+    assert steps[0]["critic"] == "plan-critic"
+    for step in steps:
+        assert (agentflow.HOME / "agents" / f"af-{step['role']}.md").exists()
+        if step["critic"]:
+            assert (agentflow.HOME / "agents" / f"af-{step['critic']}.md").exists()
+
+
+def test_pipeline_fills_defaults_and_rejects_missing_keys(tmp_path):
+    p = tmp_path / "p.toml"
+    p.write_text('[[step]]\nrole = "x"\noutput = "y.md"\n')
+    assert agentflow.load_pipeline(p)[0] == {"role": "x", "output": "y.md", "inputs": [], "critic": None, "cap": 2}
+    p.write_text('[[step]]\nrole = "x"\n')
+    with pytest.raises(ValueError, match="output"):
+        agentflow.load_pipeline(p)
+    p.write_text("")
+    with pytest.raises(ValueError):
+        agentflow.load_pipeline(p)
+
+
+def test_call_returns_text_and_logs_cost(tmp_path, fake):
+    args = fake(result())
+    assert agentflow.call("planner", "an idea", tmp_path / "run") == "hello"
+    sent = json.loads(args.read_text())
+    assert sent["stdin"] == "an idea"
+    assert sent["argv"][:3] == ["-p", "--agent", "af-planner"]
+    assert "--no-session-persistence" in sent["argv"]
+    entry = json.loads((tmp_path / "run" / "cost.jsonl").read_text())
+    assert entry["role"] == "planner" and entry["cost_usd"] == 0.01
+    assert entry["models"] == ["claude-sonnet-5-5"]
+
+
+def test_call_with_schema_returns_structured_output(tmp_path, fake):
+    verdict = {"verdict": "pass", "blocking": [], "nits": []}
+    args = fake(result(structured_output=verdict))
+    assert agentflow.call("plan-critic", "spec", tmp_path, schema=SCHEMA) == verdict
+    argv = json.loads(args.read_text())["argv"]
+    assert json.loads(argv[argv.index("--json-schema") + 1])["required"] == ["verdict", "blocking", "nits"]
+
+
+def test_call_errors_still_log_cost(tmp_path, fake):
+    fake(result(subtype="error_max_turns", is_error=True))
+    with pytest.raises(agentflow.AgentError, match="error_max_turns"):
+        agentflow.call("planner", "x", tmp_path)
+    assert json.loads((tmp_path / "cost.jsonl").read_text())["subtype"] == "error_max_turns"
+
+
+def test_call_missing_structured_output_is_an_error(tmp_path, fake):
+    fake(result())
+    with pytest.raises(agentflow.AgentError, match="structured"):
+        agentflow.call("plan-critic", "x", tmp_path, schema=SCHEMA)
+
+
+def test_call_non_json_output_is_an_error(tmp_path, fake):
+    fake("not json")
+    with pytest.raises(agentflow.AgentError, match="no JSON"):
+        agentflow.call("planner", "x", tmp_path)
+
+
+def test_call_passes_max_turns_from_agent_file(tmp_path, fake):
+    args = fake(result())
+    agentflow.call("plan-critic", "x", tmp_path)
+    argv = json.loads(args.read_text())["argv"]
+    assert argv[argv.index("--max-turns") + 1] == "15"
+
+
+def test_unknown_role_has_no_max_turns():
+    assert agentflow.max_turns("no-such-role") is None
+
+
+def test_critics_can_return_structured_output():
+    # Without StructuredOutput in tools, --json-schema calls come back empty.
+    for step in agentflow.load_pipeline(agentflow.HOME / "pipeline.toml"):
+        if step["critic"]:
+            text = (agentflow.HOME / "agents" / f"af-{step['critic']}.md").read_text()
+            tools = re.search(r"^tools:(.*)$", text, re.MULTILINE).group(1)
+            assert "StructuredOutput" in tools
