@@ -7,10 +7,13 @@ Personal agentic coding workflow on Claude Code: plan with critic loops, human a
 Python 3.11+ stdlib runner around `claude -p --agent`; `gh`; git worktrees; pytest.
 
 ## Architecture
-See README.md. `agentflow.py` is a generic runner; agent behaviour lives in `agents/af-*.md`, steps in `pipeline.toml`.
+See docs/design.md. `agentflow.py` is a generic runner; agent behaviour lives in `agents/af-*.md`, steps in `pipeline.toml`.
 
 ## Key Files
-- README.md — plan + architecture + M0 findings
+- README.md — one-page overview with diagram
+- docs/design.md — detailed design, M0 findings, milestone done-criteria
+- docs/writing.md — writing rules for every doc and writing agent
+- docs/specs/mN.md — per-milestone specs
 - agentflow.py — `init`, `call()` (headless agent call, cost log, --max-turns), pipeline loading, `run` (Phase 1: steps, Tasks JSON check, critic loop, gate 1, escalation)
 - agents/af-planner.md, agents/af-plan-critic.md — roles
 - pipeline.toml — default steps; schemas/verdict.json — critic verdict
