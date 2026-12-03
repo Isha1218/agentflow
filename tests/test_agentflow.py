@@ -253,3 +253,8 @@ def test_cli_call_reports_the_limit(tmp_path, fake, monkeypatch):
         agentflow.main(["call", "planner", "--run", str(tmp_path)])
     # a string code means exit status 1
     assert e.value.code == "error: usage limit hit. it resets 3pm."
+
+
+def test_usage_limit_matches_the_real_5_hour_message():
+    msg = "You've hit your 5-hour limit · resets 11:40pm (America/Los_Angeles)"
+    assert agentflow.usage_limit(msg) == "11:40pm (America/Los_Angeles)"

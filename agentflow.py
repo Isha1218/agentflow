@@ -55,7 +55,7 @@ class UsageLimit(Exception):
 
 def usage_limit(text):
     """The reset time named by a usage-limit message, or None if text is not one."""
-    m = re.search(r"(?:usage limit reached|limit reached|hit your limit)([^\n\"]*)", text, re.IGNORECASE)
+    m = re.search(r"(?:usage limit reached|limit reached|hit your (?:[\w-]+ )?limit)([^\n\"]*)", text, re.IGNORECASE)
     if not m:
         return None
     rest, unknown = m.group(1), "at an unknown time"
