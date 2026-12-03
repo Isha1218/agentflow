@@ -36,13 +36,44 @@ def fake(tmp_path, monkeypatch):
 
 def test_init_creates_files_and_keeps_edits(tmp_path):
     af = agentflow.init(tmp_path)
-    for name in ("config.toml", "pipeline.toml", "decisions.md", ".gitignore"):
+    for name in ("config.toml", "pipeline.toml", ".gitignore"):
         assert (af / name).exists()
     assert (af / "runs").is_dir()
     assert (af / ".gitignore").read_text() == "runs/\n"
+    assert not (af / "decisions.md").exists()
     (af / "decisions.md").write_text("mine")
     agentflow.init(tmp_path)
     assert (af / "decisions.md").read_text() == "mine"
+
+
+def write_decisions(root, text):
+    (root / ".agentflow").mkdir(exist_ok=True)
+    (root / ".agentflow" / "decisions.md").write_text(text)
+
+
+@pytest.mark.parametrize("text, expected", [
+    (None, ""),
+    ("", ""),
+    ("# Decisions\n", ""),
+    ("# D\n\n## More\n  \n", ""),
+    ("# D\n- a\n", "# D\n- a"),
+    ("#1 rule: keep it short\n", "#1 rule: keep it short"),
+])
+def test_decisions_text(tmp_path, text, expected):
+    if text is not None:
+        write_decisions(tmp_path, text)
+    assert agentflow.decisions_text(tmp_path) == expected
+
+
+def test_context_adds_decisions_only_with_text(tmp_path):
+    job = {"step": {"inputs": []}, "out": "overview.md", "milestone": None}
+    title = "# Lessons from earlier runs (decisions.md)"
+    assert title not in agentflow.context(job, tmp_path, tmp_path)
+    write_decisions(tmp_path, "# Decisions\n")
+    assert title not in agentflow.context(job, tmp_path, tmp_path)
+    write_decisions(tmp_path, "- keep fakes in tests/\n")
+    text = agentflow.context(job, tmp_path, tmp_path)
+    assert f"{title}\n\n- keep fakes in tests/\n\n# Repo" in text
 
 
 def test_default_pipeline_loads():
