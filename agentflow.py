@@ -129,7 +129,6 @@ def init(target):
     files = {
         "config.toml": DEFAULT_CONFIG,
         "pipeline.toml": (HOME / "pipeline.toml").read_text(),
-        "decisions.md": "# Decisions\n",
         ".gitignore": "runs/\n",
     }
     for name, text in files.items():
@@ -506,6 +505,14 @@ def earlier_specs(job, run_dir):
     return out + (section("Earlier specs (planned, not built)", planned) if planned else "")
 
 
+def decisions_text(cwd):
+    """Lessons in <cwd>/.agentflow/decisions.md. "" if missing, blank or only headings."""
+    path = Path(cwd) / ".agentflow" / "decisions.md"
+    text = path.read_text().strip() if path.exists() else ""
+    has_text = any(line.strip() and not re.match(r"\s*#{1,6}(\s|$)", line) for line in text.splitlines())
+    return text if has_text else ""
+
+
 def context(job, run_dir, cwd):
     """What both the author and the critic see."""
     names = [fill(n, job) for n in job["step"]["inputs"]]
@@ -513,6 +520,9 @@ def context(job, run_dir, cwd):
     text += earlier_specs(job, run_dir)
     if job["milestone"]:
         text += section("Milestone", json.dumps(job["milestone"]))
+    lessons = decisions_text(cwd)
+    if lessons:
+        text += section("Lessons from earlier runs (decisions.md)", lessons)
     return text + repo_facts(cwd)
 
 
