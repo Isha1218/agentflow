@@ -4,7 +4,7 @@ You describe a change. agentflow plans it, writes the code, tests it, and hands 
 
 You step in twice: to approve the plan, and to merge the result.
 
-**Status:** idea → plan → code → one green PR works (M0–M3). Parallel coders and a code critic are next.
+**Status:** idea → plan → parallel coders → code critic → one green PR works (M0–M4). Research agents are next.
 
 ## How it works
 
@@ -39,6 +39,8 @@ flowchart LR
 
 Yellow boxes are where you come in.
 
+Up to 3 coders work at once (`max_parallel`). Each task gets its own worktree and PR. Merges happen one at a time.
+
 ## The ideas behind it
 
 - **Code proves it works.** Tests and CI must pass before any AI reviews the code.
@@ -61,7 +63,7 @@ Yellow boxes are where you come in.
 cd your-repo
 agentflow init               # once per repo
 agentflow run "add a --version flag"
-agentflow resume <run>       # after a stop or Ctrl-C
+agentflow resume <run>       # after a stop, Ctrl-C or usage limit
 ```
 
 ## Milestones
@@ -72,8 +74,8 @@ agentflow resume <run>       # after a stop or Ctrl-C
 | M1 | Planner, critic, your approval | done |
 | M2 | Overview + a spec per milestone | done |
 | M3 | One coder, tests must pass, one PR | done |
-| M4 | Coders in parallel, code critic | next |
-| M5 | Research and architect agents, memory | |
+| M4 | Coders in parallel, code critic | done |
+| M5 | Research and architect agents, memory | next |
 
 ## More
 
