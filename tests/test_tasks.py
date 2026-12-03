@@ -414,8 +414,8 @@ def test_run_branch_moved_while_coding_is_merged_before_the_first_push(repo, age
     monkeypatch.setattr(agentflow, "push", spy)
     _, status = run(repo, monkeypatch)
     assert status == "done" and pushed and all(pushed)
-    assert len(count.read_text().split()) == 2  # checks before and after the merge
-    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 2  # task once, final once
+    assert len(count.read_text().split()) == 3  # before and after the merge, then the lessons
+    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 3  # task once, final once, again after the lessons
 
 
 def test_unmoved_run_branch_does_not_rerun_the_gate(repo, agents, monkeypatch, tmp_path):
