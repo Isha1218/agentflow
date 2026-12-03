@@ -329,6 +329,18 @@ def moved(name, text, action):
     return act
 
 
+def move_during_first_ci(monkeypatch, name, text):
+    """af/<run> moves while the task's first CI run is polled, after its PR is open."""
+    real_ci, polls = agentflow.wait_ci, []
+
+    def moving_ci(cwd, *a, **k):
+        polls.append(cwd)
+        if len(polls) == 1:
+            move_run_branch(cwd, name, text)
+        return real_ci(cwd, *a, **k)
+    monkeypatch.setattr(agentflow, "wait_ci", moving_ci)
+
+
 def resolve(text, then=None):
     """The coder resolves same.txt and commits the merge."""
     def act(cwd):
@@ -344,7 +356,8 @@ def test_moved_run_branch_is_merged_and_the_gate_runs_again(repo, agents, monkey
     count = tmp_path / "checks-run"
     set_config(repo, test_cmd=f"echo x >> {count}")
     one_milestone(agents, monkeypatch, [task("t1")])
-    agents.coder = [moved("other.txt", "x\n", commit_file("a.txt", "m1 t1: a"))]
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    move_during_first_ci(monkeypatch, "other.txt", "x\n")
     run_dir, status = run(repo, monkeypatch)
     _, st = state_of(repo)
     wt = Path(st["worktree"])
@@ -354,6 +367,26 @@ def test_moved_run_branch_is_merged_and_the_gate_runs_again(repo, agents, monkey
     assert merge[-1] == st["tasks"]["m1-t1"]["passed_sha"]
     assert (wt / "a.txt").exists() and (wt / "other.txt").exists()
     assert st["tasks"]["m1-t1"]["commits"] == 1
+
+
+def test_run_branch_moved_while_coding_is_merged_before_the_first_push(repo, agents, monkeypatch, tmp_path):
+    # GitHub runs no CI on a PR that conflicts with its base, so the task takes in af/<run> before pushing.
+    count = tmp_path / "checks-run"
+    set_config(repo, test_cmd=f"echo x >> {count}")
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [moved("other.txt", "x\n", commit_file("a.txt", "m1 t1: a"))]
+    pushed = []
+    real_push = agentflow.push
+
+    def spy(run_dir, cwd, branch, quiet=False):
+        if "--m1-t1" in branch:
+            pushed.append((Path(cwd) / "other.txt").exists())
+        return real_push(run_dir, cwd, branch, quiet)
+    monkeypatch.setattr(agentflow, "push", spy)
+    _, status = run(repo, monkeypatch)
+    assert status == "done" and pushed and all(pushed)
+    assert len(count.read_text().split()) == 2  # checks before and after the merge
+    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 2  # task once, final once
 
 
 def test_unmoved_run_branch_does_not_rerun_the_gate(repo, agents, monkeypatch, tmp_path):
@@ -410,7 +443,7 @@ def test_second_conflict_escalates_without_calling_the_coder(repo, agents, monke
 
     def moving_ci(cwd, *a, **k):
         polls.append(cwd)
-        if len(polls) == 2:  # af/<run> moves again while the resolved task is in CI
+        if len(polls) == 1:  # af/<run> moves again while the resolved task is in CI
             move_run_branch(cwd, "late.txt", "x\n")
         return real_ci(cwd, *a, **k)
     monkeypatch.setattr(agentflow, "wait_ci", moving_ci)
@@ -680,7 +713,8 @@ def test_critic_waits_for_ci_to_pass(repo, agents, monkeypatch, tmp_path):
 
 def test_critic_reviews_the_new_head_after_sync(repo, agents, monkeypatch, tmp_path):
     one_milestone(agents, monkeypatch, [task("t1")])
-    agents.coder = [moved("other.txt", "x\n", commit_file("a.txt", "m1 t1: a"))]
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    move_during_first_ci(monkeypatch, "other.txt", "x\n")
     log = []
     agents.pr_critic = [seen(log, repo, tmp_path, PASS), seen(log, repo, tmp_path, PASS)]
     _, status = run(repo, monkeypatch)
