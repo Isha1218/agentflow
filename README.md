@@ -4,7 +4,7 @@ You describe a change. agentflow plans it, writes the code, tests it, and hands 
 
 You step in twice: to approve the plan, and to merge the result.
 
-**Status:** idea → plan → parallel coders → code critic → one green PR works (M0–M4). Research agents are next.
+**Status:** idea → plan → parallel coders → code critic → one green PR works (M0–M5).
 
 ## How it works
 
@@ -19,6 +19,8 @@ flowchart LR
     classDef you fill:#ffe8a3,stroke:#b58900,color:#000
     class A,D you
 ```
+
+`--deep` adds a researcher and an architect before the planner.
 
 **2. Build** (for each milestone, in order)
 
@@ -40,6 +42,17 @@ flowchart LR
 Yellow boxes are where you come in.
 
 Up to 3 coders work at once (`max_parallel`). Each task gets its own worktree and PR. Merges happen one at a time.
+
+## Memory
+
+```mermaid
+flowchart LR
+    M[(decisions.md)] --> W[Planner<br>and coders]
+    W --> L[af-lessons]
+    L --> M
+```
+
+`.agentflow/decisions.md` holds short lessons that carry across runs. After the final CI passes, af-lessons rewrites it on the PR.
 
 ## The ideas behind it
 
@@ -63,6 +76,7 @@ Up to 3 coders work at once (`max_parallel`). Each task gets its own worktree an
 cd your-repo
 agentflow init               # once per repo
 agentflow run "add a --version flag"
+agentflow run --deep "<idea>"   # research first
 agentflow resume <run>       # after a stop, Ctrl-C or usage limit
 ```
 
@@ -75,7 +89,7 @@ agentflow resume <run>       # after a stop, Ctrl-C or usage limit
 | M2 | Overview + a spec per milestone | done |
 | M3 | One coder, tests must pass, one PR | done |
 | M4 | Coders in parallel, code critic | done |
-| M5 | Research and architect agents, memory | next |
+| M5 | Research and architect agents, memory | done |
 
 ## More
 
