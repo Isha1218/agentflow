@@ -33,7 +33,7 @@ def test_deep_run_writes_notes_and_plans_from_them(repo, agents, monkeypatch):
     answers(monkeypatch, "approve")  # the only gate is the overview's
     run_dir, status = agentflow.run("make two files", repo, deep=True)
     assert status == "done"
-    assert agents.roles() == NOTES + PLANNING + BUILD
+    assert agents.roles() == NOTES + PLANNING + BUILD + ["lessons"]
     assert state(run_dir)["deep"] is True
     research = (run_dir / "research.md").read_text()
     architecture = (run_dir / "architecture.md").read_text()
@@ -76,7 +76,7 @@ def test_run_without_deep_is_unchanged(repo, agents, monkeypatch):
     answers(monkeypatch, "approve")
     run_dir, status = agentflow.run("make two files", repo)
     assert status == "done"
-    assert agents.roles() == PLANNING + BUILD
+    assert agents.roles() == PLANNING + BUILD + ["lessons"]
     assert state(run_dir)["deep"] is False
     [planner] = prompts(agents, "planner")
     assert "\n# idea.md\n" in "\n" + planner

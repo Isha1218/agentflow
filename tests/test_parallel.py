@@ -58,10 +58,10 @@ def pair():
 
 
 def checked(proj, tmp_path):
-    """test_cmd logs which worktree it ran in."""
+    """test_cmd logs which worktree it ran in; the result lists the task worktrees only."""
     log = tmp_path / "checked"
     set_config(proj, test_cmd=f"basename $PWD >> {log}")
-    return lambda: [line.split("--")[1] for line in log.read_text().split()] if log.exists() else []
+    return lambda: [line.split("--")[1] for line in log.read_text().split() if "--" in line] if log.exists() else []
 
 
 def creates(proj, key):
@@ -278,7 +278,7 @@ def test_gate_passed_after_a_stop_waits_for_resume_to_merge(repo, agents, monkey
     run_dir, st = stop_run(repo, monkeypatch, 130)
     assert st["tasks"]["m1-t1"]["critic_sha"] and not merges(repo)
     n = len(agents.calls)
-    assert resume(repo, run_dir) == "done" and agents.calls[n:] == []
+    assert resume(repo, run_dir) == "done" and agents.roles()[n:] == ["lessons"]
     all_merged_once(repo, 1)
 
 

@@ -1543,11 +1543,14 @@ def ci_loop(run_dir, wt, config, pr, last, full):
 
 
 def finish(run_dir, wt, config, resumed=False):
-    """Copy specs, open the PR, then wait for CI, fixing failures within one shared budget."""
+    """Copy specs, open the PR, wait for CI (fixing failures within one shared budget), then the lessons phase."""
     state = load_state(run_dir)
     last = json.loads((run_dir / "milestones.json").read_text())[-1]["id"]
     full = section("You are fixing CI for this run", f"Specs are in docs/specs/{run_dir.name}/.") + \
         lessons_section(wt)
+    if resumed and state.get("phase") == "lessons":
+        lessons_phase(run_dir, wt, config, state["pr_url"], last, full)
+        return
     if not (resumed and state.get("phase") == "ci"):
         save_state(run_dir, status="coded", phase="pr")
         commit_leftovers(wt, f"{run_dir.name}: uncommitted changes")
@@ -1558,8 +1561,7 @@ def finish(run_dir, wt, config, resumed=False):
         pr = state["pr_url"]
         sync_pr(run_dir, wt, config, pr, last, full)
     ci_loop(run_dir, wt, config, pr, last, full)
-    save_state(run_dir, status="done", phase=None)
-    print(f"done. PR {pr} is green. You merge.")
+    lessons_phase(run_dir, wt, config, pr, last, full)
 
 
 # ---------- Phase 3: lessons ----------
@@ -1632,6 +1634,25 @@ def draft_lessons(run_dir, wt):
                     section("Blocking issues to fix", json.dumps(issues, indent=2)) +
                     "Return the full revised file.\n")
         save_state(run_dir, lessons_fixes=fixes + 1)
+
+
+def lessons_phase(run_dir, wt, config, pr, last, full):
+    """Commit the new decisions.md, then sync the PR. The run is done only after CI passes on it."""
+    if load_state(run_dir).get("lessons") != "committed":
+        text = draft_lessons(run_dir, wt)
+        name = ".agentflow/decisions.md"
+        path = Path(wt) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git(wt, "add", "-f", name)  # -f: the target may ignore it
+        if git(wt, "diff", "--cached", "--name-only", "--", name):
+            git(wt, "commit", "-q", "-m", f"{run_dir.name}: update {name}", "--", name)
+            print(f"lessons: committed {name}")
+        save_state(run_dir, lessons="committed", retries=0)  # CI after the lessons gets a fresh budget
+    sync_pr(run_dir, wt, config, pr, last, full)
+    ci_loop(run_dir, wt, config, pr, last, full)
+    save_state(run_dir, status="done", phase=None)
+    print(f"done. PR {pr} is green. You merge.")
 
 
 # ---------- Run and resume ----------
@@ -1785,7 +1806,7 @@ def resume(name, target):
         sys.exit(f"error: {e}")
     reset_stop()
     if state.get("stopped") == "escalated":
-        save_state(run_dir, retries=0)
+        save_state(run_dir, retries=0, lessons_fixes=0)
         for key, task in state.get("tasks", {}).items():
             if task.get("status") != "merged":
                 save_task(run_dir, key, retries=0, conflicts=0, critic_rounds=0)
@@ -1795,7 +1816,7 @@ def resume(name, target):
     print(f"resume: phase {state.get('phase')}, milestone {state.get('milestone')} "
           f"({', '.join(k for k, v in state.get('milestones', {}).items() if v == 'coded') or 'none'} coded)")
     try:
-        if state.get("phase") not in ("pr", "ci"):
+        if state.get("phase") not in ("pr", "ci", "lessons"):
             if milestone_loop(steps, run_dir, target, wt, config, resumed=True) == "aborted":
                 return run_dir, finish_aborted(run_dir)
         finish(run_dir, wt, config, resumed=True)
