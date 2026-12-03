@@ -178,6 +178,14 @@ def test_second_ctrl_c_exits_without_waiting(repo, agents, monkeypatch):
         raise SystemExit(code)
     monkeypatch.setattr(agentflow.os, "_exit", hard_exit)
 
+    pools = []
+
+    class Pool(agentflow.ThreadPoolExecutor):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            pools.append(self)
+    monkeypatch.setattr(agentflow, "ThreadPoolExecutor", Pool)
+
     def twice(cwd):
         _thread.interrupt_main()
         assert stopped()
@@ -189,9 +197,8 @@ def test_second_ctrl_c_exits_without_waiting(repo, agents, monkeypatch):
         stop_run(repo, monkeypatch, 130)
         assert exited.is_set()
     finally:
-        for thread in threading.enumerate():
-            if thread.name.startswith("ThreadPoolExecutor"):
-                thread.join(20)
+        for pool in pools:  # the hard exit skipped shutdown: finish the task before the test ends
+            pool.shutdown(wait=True)
 
 
 @three
