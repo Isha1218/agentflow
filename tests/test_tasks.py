@@ -2,8 +2,10 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import agentflow
-from conftest import answers, commit_file, sh
+from conftest import answers, commit_file, gh_log, overview, set_config, sh, spec, state_of
 
 
 def fake_gh(proj, *args):
@@ -71,7 +73,7 @@ def test_task_names(tmp_path):
 
 def test_final_pr_ci_fixes_use_their_own_session(repo, agents, monkeypatch):
     # one CI poll per task passes; the final PR fails twice, then passes
-    (repo.parent / "checks.json").write_text('["fail", "fail", "pass"]')
+    (repo.parent / "checks.json").write_text('["pass", "pass", "fail", "fail", "pass"]')
     agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b"),
                     commit_file("ci1.txt", "ci fix 1"), commit_file("ci2.txt", "ci fix 2")]
     answers(monkeypatch, "approve")
@@ -84,3 +86,83 @@ def test_final_pr_ci_fixes_use_their_own_session(repo, agents, monkeypatch):
     assert not second["session"].get("new") and second["session"]["id"] == st["sessions"]["final"]
     assert first["session"]["id"] == st["sessions"]["final"]
     assert "You are fixing CI for this run" not in second["prompt"]
+
+
+# ----- run tests -----
+
+def one_milestone(agents, monkeypatch, tasks):
+    """The plan has only m1, with these tasks."""
+    def scripted(role, prompt, *a, **k):
+        result = agents(role, prompt, *a, **k)
+        if role == "planner":
+            return overview(("m1",))
+        if role == "spec-writer":
+            head = spec("m1").split("## Tasks")[0]
+            return head + f"## Tasks\n```json\n{json.dumps(tasks)}\n```\n"
+        return result
+    monkeypatch.setattr(agentflow, "call", scripted)
+
+
+def run(proj, monkeypatch):
+    answers(monkeypatch, "approve")
+    return agentflow.run("make two files", proj)
+
+
+def needs(name, action):
+    """A coder action that first checks an earlier task's file is in its worktree."""
+    def act(cwd):
+        assert (Path(cwd) / name).exists(), f"{name} missing in {cwd}"
+        return action(cwd)
+    return act
+
+
+def test_dependent_task_sees_the_merged_work_of_its_dep(repo, agents, monkeypatch, capsys):
+    one_milestone(agents, monkeypatch, [task("t1", "t2"), task("t2")])
+    agents.coder = [commit_file("two.txt", "m1 t2: two"), needs("two.txt", commit_file("one.txt", "m1 t1: one"))]
+    run_dir, status = run(repo, monkeypatch)
+    assert status == "done"
+    prompts = [c["prompt"] for c in agents.calls if c["role"] == "coder"]
+    assert "Implement task `t2` only. Commit as `m1 t2: task t2`." in prompts[0]
+    assert "# Your task" in prompts[0] and "# Spec section\n\n## Behavior" in prompts[0]
+    out = capsys.readouterr().out
+    assert out.index("merged m1-t2") < out.index("task m1-t1: coding") < out.index("merged m1-t1")
+
+
+def test_each_task_has_its_own_retry_budget(repo, agents, monkeypatch):
+    set_config(repo, test_cmd="test -f ok1.txt")
+    one_milestone(agents, monkeypatch, [task("t1"), task("t2")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 t1: b"),
+                    commit_file("ok1.txt", "m1 t1: ok"), commit_file("c.txt", "m1 t2: c")]
+    run_dir, status = run(repo, monkeypatch)
+    _, st = state_of(repo)
+    assert status == "done"
+    assert [st["tasks"][k]["retries"] for k in ("m1-t1", "m1-t2")] == [2, 0]
+
+
+def test_task_ci_fail_then_pass_pushes_again_and_reuses_the_pr(repo, agents, monkeypatch):
+    (repo.parent / "checks.json").write_text('["fail", "pass"]')
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("fix.txt", "m1 t1: ci fix")]
+    run_dir, status = run(repo, monkeypatch)
+    _, st = state_of(repo)
+    assert status == "done" and st["tasks"]["m1-t1"]["retries"] == 1
+    creates = [a for a in gh_log(repo) if a[:2] == ["pr", "create"] and "main" not in a]
+    assert len(creates) == 1
+    fix = [c for c in agents.calls if c["role"] == "coder"][1]
+    assert "CI failed" in fix["prompt"] and not fix["session"].get("new")
+    assert (Path(st["worktree"]) / "fix.txt").exists()  # the fix was pushed and merged
+
+
+def test_existing_task_branch_escalates(repo, agents, monkeypatch):
+    def squat(cwd):
+        run_name = Path(cwd).name.split("--")[0]
+        sh(cwd, "git", "branch", f"af/{run_name}--m1-t2")
+        return commit_file("a.txt", "m1 t1: a")(cwd)
+    one_milestone(agents, monkeypatch, [task("t1"), task("t2")])
+    agents.coder = [squat]
+    answers(monkeypatch, "approve")
+    with pytest.raises(SystemExit):
+        agentflow.run("make two files", repo)
+    run_dir, st = state_of(repo)
+    assert f"af/{run_dir.name}--m1-t2 exists" in (run_dir / "escalation.md").read_text()
+    assert "m1-t2" not in st["tasks"]

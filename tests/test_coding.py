@@ -53,14 +53,27 @@ def test_full_run_codes_each_milestone_and_opens_one_green_pr(repo, agents, monk
     wt = Path(st["worktree"])
     assert st["status"] == "done" and st["milestones"] == {"m1": "coded", "m2": "coded"}
     assert wt.parent.name == "proj-af" and not str(wt).startswith(str(repo) + "/")
-    assert all(c["cwd"] == wt for c in agents.calls if c["role"] in ("coder", "spec-writer"))
+    assert all(c["cwd"] == wt for c in agents.calls if c["role"] == "spec-writer")
+    assert [c["cwd"].name for c in agents.calls if c["role"] == "coder"] == \
+        [f"{run_dir.name}--m1-t1", f"{run_dir.name}--m2-t1"]
     m2_spec_prompt = [c["prompt"] for c in agents.calls if c["role"] == "spec-writer"][1]
     assert "# Earlier specs (built)" in m2_spec_prompt and "m1.txt" in m2_spec_prompt
     assert sh(repo, "git", "log", "--oneline", "main").count("\n") == 0  # main untouched
     assert (wt / "docs" / "specs" / run_dir.name / "m1.md").exists()
     assert "- (coder) used a plain text file" in (run_dir / "specs" / "m1.md").read_text()
     creates = [a for a in gh_log(repo) if a[:2] == ["pr", "create"]]
-    assert len(creates) == 1 and creates[0][creates[0].index("--base") + 1] == "main"
+    run_branch = f"af/{run_dir.name}"
+    assert [a[a.index("--base") + 1] for a in creates] == [run_branch, run_branch, "main"]
+    assert [a[a.index("--head") + 1] for a in creates] == [f"{run_branch}--m1-t1", f"{run_branch}--m2-t1", run_branch]
+    assert creates[0][creates[0].index("--title") + 1] == "m1 t1: make m1"
+    task_body = (run_dir / "pr_body_m1-t1.md").read_text()
+    assert "make m1" in task_body and "## Spec section: Behavior" in task_body and "file exists" in task_body
+    merges = [a for a in gh_log(repo) if a[:2] == ["pr", "merge"]]
+    assert [a[-1] for a in merges] == [st["tasks"][k]["passed_sha"] for k in ("m1-t1", "m2-t1")]
+    assert all("--merge" in a and "--delete-branch" not in a for a in merges)
+    assert [t["status"] for t in st["tasks"].values()] == ["merged", "merged"]
+    assert sorted(p.name for p in wt.parent.iterdir()) == [run_dir.name]  # task worktrees are gone
+    assert sh(repo, "git", "branch", "--list", f"{run_branch}--*") == ""
     body = (run_dir / "pr_body.md").read_text()
     assert f"/blob/af/{run_dir.name}/docs/specs/{run_dir.name}/m1.md#behavior" in body
     assert "used a plain text file" in body
@@ -78,7 +91,7 @@ def test_failing_check_retries_three_times_then_opus_then_succeeds(repo, agents,
     m1_models = [c["model"] for c in agents.calls if c["role"] == "coder"][:5]
     assert m1_models == [None, None, None, None, "opus"]
     wt = Path(json.loads((run_dir / "state.json").read_text())["worktree"])
-    assert "m1: uncommitted coder changes" in sh(wt, "git", "log", "--format=%s")
+    assert "m1 t1: uncommitted coder changes" in sh(wt, "git", "log", "--format=%s")
 
 
 def test_checks_never_pass_escalates(repo, agents, monkeypatch):
@@ -89,7 +102,7 @@ def test_checks_never_pass_escalates(repo, agents, monkeypatch):
     assert e.value.code == 1
     run_dir, st = state_of(repo)
     assert st["status"] == "escalated" and st["stopped"] == "escalated"
-    assert "Milestone m1" in (run_dir / "escalation.md").read_text()
+    assert "Task m1-t1: checks still fail" in (run_dir / "escalation.md").read_text()
     assert len([c for c in agents.calls if c["role"] == "coder"]) == 5
     assert not [a for a in gh_log(repo) if a[:2] == ["pr", "create"]]
 
@@ -124,7 +137,7 @@ def test_coder_sessions_are_resumed_for_fixes(repo, agents, monkeypatch):
 # ----- CI -----
 
 def test_ci_fail_then_fix_pushes_again_without_a_second_pr(repo, agents, monkeypatch):
-    (repo.parent / "checks.json").write_text('["fail", "pass"]')
+    (repo.parent / "checks.json").write_text('["pass", "pass", "fail", "pass"]')  # the final PR fails once
     agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b"),
                     commit_file("ci.txt", "m2 ci fix", decisions="pinned the CI python")]
     run_dir, status = run(repo, monkeypatch)
@@ -132,14 +145,14 @@ def test_ci_fail_then_fix_pushes_again_without_a_second_pr(repo, agents, monkeyp
     ci_prompt = [c["prompt"] for c in agents.calls if c["role"] == "coder"][2]
     assert "FAILED test_x.py::test_ci" in ci_prompt
     log = gh_log(repo)
-    assert len([a for a in log if a[:2] == ["pr", "create"]]) == 1
+    assert len([a for a in log if a[:2] == ["pr", "create"] and "main" in a]) == 1
     assert [a for a in log if a[:2] == ["pr", "edit"]]
     assert "pinned the CI python" in (run_dir / "specs" / "m2.md").read_text()
     assert "pinned the CI python" in (run_dir / "pr_body.md").read_text()
 
 
 def test_ci_fixes_share_one_budget(repo, agents, monkeypatch):
-    (repo.parent / "checks.json").write_text('["fail"]')
+    (repo.parent / "checks.json").write_text('["pass", "pass", "fail"]')
     agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b")] + \
         [commit_file(f"c{i}.txt", f"m2 ci {i}") for i in range(4)]
     with pytest.raises(SystemExit):
@@ -152,7 +165,7 @@ def test_ci_fixes_share_one_budget(repo, agents, monkeypatch):
 
 def test_no_push_while_local_checks_fail_during_ci_fix(repo, agents, monkeypatch):
     set_config(repo, test_cmd="test ! -f broken.txt")
-    (repo.parent / "checks.json").write_text('["fail", "pass"]')
+    (repo.parent / "checks.json").write_text('["pass", "pass", "fail", "pass"]')
     agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b"),
                     commit_file("broken.txt", "m2 ci bad"),
                     lambda cwd: (sh(cwd, "git", "rm", "-q", "broken.txt"), sh(cwd, "git", "commit", "-q", "-m", "m2 ci good"), "ok\n## Decisions\nNone")[-1]]

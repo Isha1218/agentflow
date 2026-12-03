@@ -837,42 +837,169 @@ def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label, key=Non
             return True, report
 
 
-def coder_prompt(job, run_dir, wt, config):
+def task_prompt(job, task, run_dir, cwd, config):
+    mid = job["milestone"]["id"]
     checks = "\n".join(f"- {k}: `{config[k]}`" for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip())
-    return context(job, run_dir, wt) + section("Checks you must pass", checks or "none configured") + \
-        f"Implement milestone {job['milestone']['id']} now, task by task, committing as you go.\n"
+    spec = (run_dir / "specs" / f"{mid}.md").read_text()
+    return context(job, run_dir, cwd) + section("Checks you must pass", checks or "none configured") + \
+        section("Your task", json.dumps(task, indent=2)) + \
+        section("Spec section", f"## {task['section']}\n\n{spec_section_text(spec, task['section'])}") + \
+        f"Implement task `{task['id']}` only. Commit as `{mid} {task['id']}: {task['title']}`.\n"
 
 
-def code_milestone(step, m, run_dir, wt, config, resumed=False):
-    job = {"step": step, "out": step["output"].format(id=m["id"]), "milestone": m}
-    full = coder_prompt(job, run_dir, wt, config)
-    state = load_state(run_dir)
-    key = m["id"]
-    if resumed and state.get("phase") == "code" and state.get("milestone") == m["id"]:
-        base = state["base"][m["id"]]
-        commit_leftovers(wt, f"{m['id']}: uncommitted changes before resume")
-        ok, report = verify(run_dir, wt, config, base, m["id"])
-        if not (ok and load_task(run_dir, key).get("finished")):
-            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"], key)
-    else:
-        base = git(wt, "rev-parse", "HEAD")
-        save_state(run_dir, status="coding", phase="code", milestone=m["id"], base={m["id"]: base})
-        save_task(run_dir, key, retries=0, finished=False)
-        print(f"step coder -> {job['out']}")
-        finished = coder_call(run_dir, wt, key, m["id"], full, full)
-        ok, report = verify(run_dir, wt, config, base, m["id"])
-        if not finished:
-            report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
-        if not (ok and finished):
-            print("  checks failed" if finished else "  coder ran out of turns")
-            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"], key)
+def start_task(run_dir, wt, key):
+    """Return the task's worktree, creating it from af/<run> for a task with no state."""
+    branch, twt = task_branch(run_dir, key), task_worktree(wt, run_dir, key)
+    if not load_task(run_dir, key):
+        for name, taken in ((branch, git(wt, "branch", "--list", branch)), (twt, twt.exists())):
+            if taken:
+                escalate(run_dir, f"{name} exists", stop=True)
+        # State first: an interrupt before the worktree exists is recovered on resume.
+        save_task(run_dir, key, status="coding", base=git(wt, "rev-parse", "HEAD"), session=None,
+                  finished=False, retries=0, conflicts=0)
+        git(wt, "worktree", "add", "-q", "-b", branch, str(twt), f"af/{run_dir.name}")
+    return twt
+
+
+def local_gate(run_dir, twt, config, key, mid, full, label, ran_out=False):
+    """Local checks on the task, with coder fixes within the task's budget. Escalates if they stay red."""
+    base = load_task(run_dir, key)["base"]
+    ok, report = verify(run_dir, twt, config, base, label)
+    finished = load_task(run_dir, key).get("finished")
+    if ran_out:
+        report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
+    if ok and finished:
+        print("  checks pass")
+        return
+    print("  checks failed" if finished else "  coder did not finish")
+    ok, report = fix_loop(run_dir, twt, config, mid, base, report, full, label, key)
     if not ok:
-        escalate(run_dir, f"Milestone {m['id']}: checks still fail after 3 tries and 1 on Opus.", report=report, stop=True)
-    commits = git(wt, "rev-list", "--count", f"{base}..HEAD")
-    (run_dir / job["out"]).parent.mkdir(parents=True, exist_ok=True)
-    (run_dir / job["out"]).write_text(f"# {m['id']}\n\n{commits} commits since {base[:7]}\n\n{report[-2000:]}\n")
-    print(f"  {m['id']}: {commits} commits")
-    save_state(run_dir, milestones={m["id"]: "coded"}, phase=None, milestone=None)
+        escalate(run_dir, f"Task {key}: checks still fail after 3 tries and 1 on Opus.", report=report, stop=True)
+
+
+def push_run_branch(run_dir, wt):
+    """Push af/<run> so a task PR has a base."""
+    push(run_dir, wt, f"af/{run_dir.name}", quiet=True)
+
+
+def task_pr_body(run_dir, mid, task):
+    spec = (run_dir / "specs" / f"{mid}.md").read_text()
+    return (f"{task['title']}\n\n## Spec section: {task['section']}\n\n"
+            f"{spec_section_text(spec, task['section'])[:50000]}\n\n## Test\n\n{task['test']}\n")
+
+
+def open_task_pr(run_dir, twt, key, mid, task):
+    """Open the task PR into af/<run>, or reuse the saved or existing one."""
+    branch = task_branch(run_dir, key)
+    pr = load_task(run_dir, key).get("pr")
+    if not pr:
+        code, out, _ = gh(twt, "pr", "list", "--head", branch, "--json", "url", "-q", ".[0].url")
+        pr = out if code == 0 and out.startswith("http") else None
+    if not pr:
+        body = run_dir / f"pr_body_{key}.md"
+        body.write_text(task_pr_body(run_dir, mid, task))
+        code, out, err = gh(twt, "pr", "create", "--base", f"af/{run_dir.name}", "--head", branch,
+                            "--title", f"{mid} {task['id']}: {task['title']}"[:250], "--body-file", str(body))
+        if code:
+            escalate(run_dir, f"Task {key}: gh pr create failed.", report=err or out, stop=True)
+        pr = out.splitlines()[-1]
+    save_task(run_dir, key, pr=pr)
+    print(f"  task PR: {pr}")
+    return pr
+
+
+def task_ci(run_dir, wt, twt, config, key, mid, task, full, label):
+    """Push, open the task PR and poll CI, fixing failures. Saves the SHA that passed."""
+    name = config.get("ci_check_name", "").strip()
+    while True:
+        save_task(run_dir, key, status="ci")
+        push_run_branch(run_dir, wt)
+        push(run_dir, twt, task_branch(run_dir, key))
+        pr = open_task_pr(run_dir, twt, key, mid, task)
+        if name:
+            result, report = wait_ci(twt, pr, name)
+            if result == "stuck":
+                escalate(run_dir, f"Task {key}: CI did not reach pass.", report=report, stop=True)
+            if result == "fail":
+                print(f"  ci {name}: fail")
+                head = git(twt, "rev-parse", "HEAD")
+                ok, report = fix_loop(run_dir, twt, config, mid, head, "CI failed:\n" + report, full, label, key)
+                if not ok:
+                    escalate(run_dir, f"Task {key}: CI still fails after 3 tries and 1 on Opus.",
+                             report=report, stop=True)
+                continue
+        save_task(run_dir, key, passed_sha=git(twt, "rev-parse", "HEAD"))
+        return
+
+
+def ff_run_branch(run_dir, wt):
+    """Fetch af/<run> and fast-forward the run worktree to it."""
+    branch = f"af/{run_dir.name}"
+    for args in (("fetch", "-q", "origin", branch), ("merge", "-q", "--ff-only", f"origin/{branch}")):
+        proc = subprocess.run(["git", *args], cwd=wt, capture_output=True, text=True)
+        if proc.returncode:
+            escalate(run_dir, f"{branch} has local commits: it cannot fast-forward.", report=proc.stderr, stop=True)
+
+
+def cleanup_task(run_dir, wt, key):
+    """After the PR merged: update the run worktree, drop the task's worktree and local branch."""
+    branch, twt = task_branch(run_dir, key), task_worktree(wt, run_dir, key)
+    ff_run_branch(run_dir, wt)
+    if twt.exists():
+        git(wt, "worktree", "remove", "--force", str(twt))
+    git(wt, "worktree", "prune")
+    if git(wt, "branch", "--list", branch):
+        git(wt, "branch", "-q", "-D", branch)
+    save_task(run_dir, key, status="merged")
+    print(f"  merged {key}")
+
+
+def merge_task(run_dir, wt, key):
+    """Merge the task PR, only if its head is still the SHA that passed."""
+    task = load_task(run_dir, key)
+    git(wt, "fetch", "-q", "origin", f"af/{run_dir.name}")
+    commits = git(wt, "rev-list", "--count", "--no-merges", f"origin/af/{run_dir.name}..{task['passed_sha']}")
+    save_task(run_dir, key, status="merging", commits=int(commits))
+    code, out, err = gh(wt, "pr", "merge", task["pr"], "--merge", "--match-head-commit", task["passed_sha"])
+    if code:
+        escalate(run_dir, f"Task {key}: gh pr merge failed.", report=err or out, stop=True)
+    cleanup_task(run_dir, wt, key)
+
+
+def run_task(step, m, task, run_dir, wt, config):
+    """The whole flow of one task, starting from its saved state."""
+    mid = m["id"]
+    key, label = task_key(mid, task["id"]), f"{mid} {task['id']}"
+    job = {"step": step, "out": step["output"].format(id=mid), "milestone": m}
+    resumed = bool(load_task(run_dir, key))
+    print(f"task {key}: coding")
+    twt = start_task(run_dir, wt, key)
+    full = task_prompt(job, task, run_dir, twt, config)
+    if resumed:
+        commit_leftovers(twt, f"{label}: uncommitted changes before resume")
+    ran_out = False
+    if not load_task(run_dir, key).get("session"):
+        ran_out = not coder_call(run_dir, twt, key, mid, full, full)
+    local_gate(run_dir, twt, config, key, mid, full, label, ran_out)
+    task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
+    merge_task(run_dir, wt, key)
+
+
+def code_milestone(step, m, run_dir, wt, config):
+    """Run the milestone's tasks one at a time, each once its deps are merged."""
+    mid = m["id"]
+    path = run_dir / "specs" / f"{mid}.tasks.json"
+    save_state(run_dir, status="coding", phase="code", milestone=mid)
+    if not path.exists():
+        escalate(run_dir, f"specs/{mid}.tasks.json is missing: fix the Tasks block of specs/{mid}.md.", stop=True)
+    tasks = json.loads(path.read_text())
+    print(f"{mid}: coding")
+    while task := next_task(tasks, load_state(run_dir), mid):
+        run_task(step, m, task, run_dir, wt, config)
+    out = run_dir / step["output"].format(id=mid)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(f"# {mid}\n\n{len(tasks)} tasks merged\n")
+    save_state(run_dir, milestones={mid: "coded"}, phase=None, milestone=None)
 
 
 # ---------- Phase 3: pull request and CI ----------
@@ -925,11 +1052,12 @@ def pr_body(run_dir, wt, repo_url, base_branch, short=False):
     return body
 
 
-def push(run_dir, wt):
-    proc = subprocess.run(["git", "push", "-q", "-u", "origin", f"af/{run_dir.name}"], cwd=wt, capture_output=True, text=True)
+def push(run_dir, cwd, branch, quiet=False):
+    proc = subprocess.run(["git", "push", "-q", "-u", "origin", branch], cwd=cwd, capture_output=True, text=True)
     if proc.returncode:
         escalate(run_dir, "git push was rejected.", report=proc.stderr, stop=True)
-    print(f"pushed af/{run_dir.name}")
+    if not quiet:
+        print(f"pushed {branch}")
 
 
 def write_body(run_dir, wt, config):
@@ -941,7 +1069,7 @@ def write_body(run_dir, wt, config):
 
 def open_pr(run_dir, wt, config):
     """Push and open the PR once. Reuses a saved or existing PR."""
-    push(run_dir, wt)
+    push(run_dir, wt, f"af/{run_dir.name}")
     pr = load_state(run_dir).get("pr_url")
     if not pr:
         code, out, _ = gh(wt, "pr", "list", "--head", f"af/{run_dir.name}", "--json", "url", "-q", ".[0].url")
@@ -1059,7 +1187,7 @@ def milestone_loop(steps, run_dir, target, wt, config, resumed=False):
         here = resumed and state.get("milestone") == m["id"]
         for step in group:
             if step["check"] == "code":
-                code_milestone(step, m, run_dir, wt, config, resumed=here and state.get("phase") == "code")
+                code_milestone(step, m, run_dir, wt, config)
             elif m["id"] not in load_state(run_dir).get("specs", {}):
                 save_state(run_dir, phase="spec", milestone=m["id"])
                 if spec_milestone(step, m, run_dir, wt or target, resumed=here) == "aborted":
