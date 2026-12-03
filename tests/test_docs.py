@@ -23,7 +23,6 @@ ROOT = Path(__file__).resolve().parent.parent
         "project.md", 400,
         ["--deep", "decisions.md", "af-researcher", "af-architect", "af-lessons"],
         id="project.md",
-        marks=pytest.mark.xfail(strict=True, reason="m4 t3 updates this doc"),
     ),
 ])
 def test_docs(name, limit, mentions):
