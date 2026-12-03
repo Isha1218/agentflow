@@ -507,7 +507,8 @@ def earlier_specs(job, run_dir):
 
 def context(job, run_dir, cwd):
     """What both the author and the critic see."""
-    text = "".join(section(fill(n, job), (run_dir / fill(n, job)).read_text()) for n in job["step"]["inputs"])
+    names = [fill(n, job) for n in job["step"]["inputs"]]
+    text = "".join(section(n, (run_dir / n).read_text()) for n in names if (run_dir / n).exists())
     text += earlier_specs(job, run_dir)
     if job["milestone"]:
         text += section("Milestone", json.dumps(job["milestone"]))
@@ -521,6 +522,8 @@ def writing_rules():
 def critic_label(job):
     if job["milestone"]:
         return f"# Spec to review: {job['milestone']['id']}"
+    if job["step"]["check"] == "notes":
+        return f"# Notes to review: {job['out']}"
     return "# Overview to review"
 
 
@@ -640,7 +643,7 @@ def total_cost(run_dir):
 
 
 def show(job, run_dir):
-    print(f"\n{'spec ' + job['milestone']['id'] if job['milestone'] else 'overview'}: {run_dir / job['out']}")
+    print(f"\n{'spec ' + job['milestone']['id'] if job['milestone'] else job['out']}: {run_dir / job['out']}")
     if job["milestone"]:
         path = (run_dir / job["out"]).with_name(Path(job["out"]).stem + ".tasks.json")
         for t in json.loads(path.read_text()) if path.exists() else []:
@@ -667,7 +670,7 @@ def gate(job, run_dir, cwd, reasons=()):
         show(job, run_dir)
         answer = ask("approve / edit <note> / abort > ")
         if answer == "approve":
-            if not job["milestone"] and not (run_dir / "milestones.json").exists():
+            if job["step"]["check"] == "overview" and not (run_dir / "milestones.json").exists():
                 _, err = extract_json((run_dir / job["out"]).read_text(), "Milestones")
                 print(f"cannot approve: milestones are invalid ({err or 'see escalation.md'}). Use edit <note> or abort.")
                 continue
