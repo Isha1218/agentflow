@@ -99,7 +99,7 @@ def test_no_commit_counts_as_a_failed_try(repo, agents, monkeypatch):
     agents.coder = [nothing, commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b")]
     run_dir, status = run(repo, monkeypatch)
     fix_prompt = [c["prompt"] for c in agents.calls if c["role"] == "coder"][1]
-    assert status == "done" and "no commit since milestone start" in fix_prompt
+    assert status == "done" and "no commit since start" in fix_prompt
 
 
 def test_max_turns_counts_as_a_failed_try(repo, agents, monkeypatch):

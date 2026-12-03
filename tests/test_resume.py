@@ -44,7 +44,7 @@ def test_interrupt_during_coder_then_resume_skips_m1_and_resumes_session(repo, a
     run_dir, st = start(repo, monkeypatch, 130)
     assert st["stopped"] == "interrupted" and st["phase"] == "code" and st["milestone"] == "m2"
     assert "agentflow resume" in capsys.readouterr().out
-    saved = st["sessions"]["m2"]
+    saved = st["tasks"]["m2"]["session"]
     n = len(agents.calls)
     agents.coder = [commit_file("rest.txt", "m2 t2: rest")]
     _, status = resume(repo, run_dir, monkeypatch)
@@ -52,13 +52,13 @@ def test_interrupt_during_coder_then_resume_skips_m1_and_resumes_session(repo, a
     assert status == "done"
     assert [c["role"] for c in later] == ["coder"]  # no m1 work, no new m2 spec
     assert later[0]["session"]["id"] == saved
-    assert "Continue the remaining tasks" in later[0]["prompt"] or "remaining tasks" in later[0]["prompt"]
+    assert "finish the work" in later[0]["prompt"]
 
 
 def test_half_built_milestone_with_passing_checks_still_resumes_coder(repo, agents, monkeypatch):
     agents.coder = [commit_file("a.txt", "m1 t1: a"), interrupt]
     run_dir, st = start(repo, monkeypatch, 130)
-    assert st["coder_finished"] is False
+    assert st["tasks"]["m2"]["finished"] is False
     agents.coder = [commit_file("rest.txt", "m2 t2: rest")]
     resume(repo, run_dir, monkeypatch)
     assert agents.roles()[-1] == "coder"
@@ -68,7 +68,7 @@ def test_escalated_resume_gets_a_fresh_budget(repo, agents, monkeypatch):
     set_config(repo, test_cmd="test -f good.txt")
     agents.coder = [commit_file(f"f{i}.txt", f"m1 t1: try {i}") for i in range(5)]
     run_dir, st = start(repo, monkeypatch, 1)
-    assert st["retries"] == 4
+    assert st["tasks"]["m1"]["retries"] == 4
     agents.coder = [commit_file("x.txt", "m1 again"), commit_file("good.txt", "m1 fix"), commit_file("b.txt", "m2 t1: b")]
     _, status = resume(repo, run_dir, monkeypatch)
     assert status == "done"
@@ -78,12 +78,12 @@ def test_interrupted_resume_keeps_retries(repo, agents, monkeypatch):
     set_config(repo, test_cmd="test -f good.txt")
     agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 try"), interrupt]
     run_dir, st = start(repo, monkeypatch, 130)
-    assert st["retries"] == 2
+    assert st["tasks"]["m1"]["retries"] == 2
     agents.coder = [commit_file("c.txt", "m1 try 3"), commit_file("d.txt", "m1 try opus")]
     with pytest.raises(SystemExit):
         resume(repo, run_dir, monkeypatch)
     _, st = state_of(repo)
-    assert st["retries"] == 4 and st["status"] == "escalated"
+    assert st["tasks"]["m1"]["retries"] == 4 and st["status"] == "escalated"
 
 
 def test_human_fix_during_code_marks_coded_without_agent_call(repo, agents, monkeypatch):
@@ -212,7 +212,7 @@ def test_usage_limit_during_coder_stops_then_resume_finishes(repo, agents, monke
     _, status = resume(repo, run_dir, monkeypatch)
     later = agents.calls[n:]
     assert status == "done" and [c["role"] for c in later] == ["coder", "coder"]  # no m1 work
-    assert {c["session"]["id"] for c in later} == {st["sessions"]["m2"]}
+    assert {c["session"]["id"] for c in later} == {st["tasks"]["m2"]["session"]}
     assert state_of(repo)[1]["status"] == "done"
 
 
@@ -220,11 +220,11 @@ def test_usage_limit_during_check_retry_keeps_retries(repo, agents, monkeypatch)
     set_config(repo, test_cmd="test -f good.txt")
     agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 try"), limit]
     run_dir, st = start(repo, monkeypatch, 130)
-    assert st["retries"] == 2
+    assert st["tasks"]["m1"]["retries"] == 2
     agents.coder = [limit]
     with pytest.raises(SystemExit):
         resume(repo, run_dir, monkeypatch)
-    assert state_of(repo)[1]["retries"] == 3  # counted on from 2, not reset
+    assert state_of(repo)[1]["tasks"]["m1"]["retries"] == 3  # counted on from 2, not reset
 
 
 def test_usage_limit_during_plan_critic_resumes_at_the_gate(repo, agents, monkeypatch, capsys):

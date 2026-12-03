@@ -359,6 +359,30 @@ def read_config(target):
     return config
 
 
+def task_key(mid, tid):
+    return f"{mid}-{tid}"
+
+
+def load_task(run_dir, key):
+    """state['tasks'][key], or {} if the task has not started."""
+    return load_state(run_dir).get("tasks", {}).get(key, {})
+
+
+def save_task(run_dir, key, **fields):
+    """Merge fields into state['tasks'][key] and write atomically."""
+    save_state(run_dir, tasks={key: {**load_task(run_dir, key), **fields}})
+
+
+def next_task(tasks, state, mid):
+    """The first task in list order that is not merged and whose deps are all merged, or None."""
+    saved = state.get("tasks", {})
+
+    def merged(tid):
+        return saved.get(task_key(mid, tid), {}).get("status") == "merged"
+
+    return next((t for t in tasks if not merged(t["id"]) and all(map(merged, t["deps"]))), None)
+
+
 class Stop(Exception):
     """The run stopped and can be resumed (escalated)."""
 
@@ -645,6 +669,15 @@ def worktree_path(target, run_dir):
     return target.parent / f"{target.name}-af" / run_dir.name
 
 
+def task_branch(run_dir, key):
+    return f"af/{run_dir.name}--{key}"
+
+
+def task_worktree(wt, run_dir, key):
+    """Next to the run worktree wt."""
+    return Path(wt).parent / f"{run_dir.name}--{key}"
+
+
 def preflight(target, run_dir, config):
     """Cheap checks before any agent call. Raises RuntimeError with a readable message."""
     branch, base = f"af/{run_dir.name}", config["base_branch"]
@@ -720,56 +753,82 @@ def append_decisions(spec_path, items):
     return len(new)
 
 
-def coder_call(run_dir, wt, mid, prompt, full_prompt, model=None):
-    """One coder call on milestone mid's session. Returns True if the coder finished its turn.
-    Decisions are added to the spec at once. A lost session falls back to a fresh one."""
-    saved = load_state(run_dir).get("sessions", {}).get(mid)
+def coder_call(run_dir, cwd, key, mid, prompt, full, model=None):
+    """One coder call. Returns True if the coder finished its turn.
+    With a task key, the session and `finished` live in state['tasks'][key]; with key=None (the final PR)
+    in state['sessions']['final'] and state['coder_finished']. Decisions go into specs/<mid>.md at once.
+    A lost session falls back to a fresh one, which gets `full` first."""
+    def record(session_id, finished=None):
+        if key:
+            save_task(run_dir, key, session=session_id, **({} if finished is None else {"finished": finished}))
+        else:
+            save_state(run_dir, sessions={"final": session_id},
+                       **({} if finished is None else {"coder_finished": finished}))
+
+    saved = coder_session(run_dir, key)
     session = {"id": saved} if saved else {"id": str(uuid.uuid4()), "new": True}
-    # Save the id and coder_finished=False before the call, so an interrupt can resume it.
-    save_state(run_dir, sessions={mid: session["id"]}, coder_finished=False)
+    # Save the id and finished=False before the call, so an interrupt can resume it.
+    record(session["id"], False)
     try:
         try:
-            text = call("coder", prompt, run_dir, cwd=wt, session=session, model=model)
+            text = call("coder", prompt, run_dir, cwd=cwd, session=session, model=model)
         except AgentError as e:
             if session.get("new") or e.subtype:
                 raise
             print("  saved coder session not found; starting a fresh one")
             session = {"id": str(uuid.uuid4()), "new": True}
-            save_state(run_dir, sessions={mid: session["id"]})
-            text = call("coder", full_prompt + "\n" + prompt, run_dir, cwd=wt, session=session, model=model)
+            record(session["id"])
+            text = call("coder", full + "\n" + prompt, run_dir, cwd=cwd, session=session, model=model)
     except AgentError as e:
-        save_state(run_dir, sessions={mid: session["id"]})
+        record(session["id"])
         if e.subtype == "error_max_turns":
             return False
         raise
-    save_state(run_dir, sessions={mid: session["id"]}, coder_finished=True)
+    record(session["id"], True)
     n = append_decisions(run_dir / "specs" / f"{mid}.md", coder_decisions(text))
     if n:
         print(f"  {n} coder decision(s) added to specs/{mid}.md")
     return True
 
 
+def coder_session(run_dir, key):
+    """The saved coder session id of a task, or of the final PR when key is None."""
+    if key:
+        return load_task(run_dir, key).get("session")
+    return load_state(run_dir).get("sessions", {}).get("final")
+
+
+def resume_coder(run_dir, cwd, key, mid, message, full, model=None):
+    """Send message to the saved session. A session that does not exist yet also gets `full`."""
+    if not coder_session(run_dir, key):
+        message = full + "\n" + message
+    return coder_call(run_dir, cwd, key, mid, message, full, model)
+
+
 def verify(run_dir, wt, config, base, label):
     commit_leftovers(wt, f"{label}: uncommitted coder changes")
     if git(wt, "rev-parse", "HEAD") == base:
-        return False, "no commit since milestone start"
+        return False, "no commit since start"
     return run_checks(wt, config)
 
 
-def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label):
-    """Resume the coder until it finishes and checks pass. Shares state['retries']:
-    3 tries, then 1 on Opus. Returns (ok, report)."""
+def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label, key=None):
+    """Resume the coder until it finishes and checks pass: 3 tries, then 1 on Opus.
+    The budget is the task's `retries`, or state['retries'] when key is None. Returns (ok, report)."""
     while True:
-        tries = load_state(run_dir).get("retries", 0)
+        tries = (load_task(run_dir, key) if key else load_state(run_dir)).get("retries", 0)
         if tries >= 4:
             return False, report
         tries += 1
-        save_state(run_dir, retries=tries)
+        if key:
+            save_task(run_dir, key, retries=tries)
+        else:
+            save_state(run_dir, retries=tries)
         model = "opus" if tries == 4 else None
         print(f"  coder fix {tries}/3{' (opus)' if model else ''}")
         message = section("Checks failed or work is unfinished", report) + \
-            "Fix it and finish any remaining tasks. Commit. End with ## Decisions.\n"
-        finished = coder_call(run_dir, wt, mid, message, full_prompt, model)
+            "Fix it and finish the work. Commit. End with ## Decisions.\n"
+        finished = resume_coder(run_dir, wt, key, mid, message, full_prompt, model)
         ok, report = verify(run_dir, wt, config, base, label)
         if not finished:
             report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
@@ -788,24 +847,25 @@ def code_milestone(step, m, run_dir, wt, config, resumed=False):
     job = {"step": step, "out": step["output"].format(id=m["id"]), "milestone": m}
     full = coder_prompt(job, run_dir, wt, config)
     state = load_state(run_dir)
+    key = m["id"]
     if resumed and state.get("phase") == "code" and state.get("milestone") == m["id"]:
         base = state["base"][m["id"]]
         commit_leftovers(wt, f"{m['id']}: uncommitted changes before resume")
         ok, report = verify(run_dir, wt, config, base, m["id"])
-        if not (ok and state.get("coder_finished")):
-            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"])
+        if not (ok and load_task(run_dir, key).get("finished")):
+            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"], key)
     else:
         base = git(wt, "rev-parse", "HEAD")
-        save_state(run_dir, status="coding", phase="code", milestone=m["id"], base={m["id"]: base},
-                   retries=0, coder_finished=False)
+        save_state(run_dir, status="coding", phase="code", milestone=m["id"], base={m["id"]: base})
+        save_task(run_dir, key, retries=0, finished=False)
         print(f"step coder -> {job['out']}")
-        finished = coder_call(run_dir, wt, m["id"], full, full)
+        finished = coder_call(run_dir, wt, key, m["id"], full, full)
         ok, report = verify(run_dir, wt, config, base, m["id"])
         if not finished:
             report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
         if not (ok and finished):
             print("  checks failed" if finished else "  coder ran out of turns")
-            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"])
+            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"], key)
     if not ok:
         escalate(run_dir, f"Milestone {m['id']}: checks still fail after 3 tries and 1 on Opus.", report=report, stop=True)
     commits = git(wt, "rev-list", "--count", f"{base}..HEAD")
@@ -1129,6 +1189,9 @@ def resume(name, target):
         sys.exit(f"error: {e}")
     if state.get("stopped") == "escalated":
         save_state(run_dir, retries=0)
+        for key, task in state.get("tasks", {}).items():
+            if task.get("status") != "merged":
+                save_task(run_dir, key, retries=0, conflicts=0)
     save_state(run_dir, stopped=None, status=state["status"] if status != "escalated" else "coding")
     steps = load_pipeline(target / ".agentflow" / "pipeline.toml")
     config = read_config(target)
