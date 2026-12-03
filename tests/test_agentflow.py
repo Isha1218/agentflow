@@ -47,15 +47,42 @@ def test_init_creates_files_and_keeps_edits(tmp_path):
 
 def test_default_pipeline_loads():
     steps = agentflow.load_pipeline(agentflow.HOME / "pipeline.toml")
-    assert [s["role"] for s in steps] == ["planner", "spec-writer", "coder"]
-    assert steps[2]["check"] == "code" and "specs/{id}.md" in steps[2]["inputs"]
-    assert steps[0]["critic"] == steps[1]["critic"] == "plan-critic"
-    assert steps[1]["each"] == "milestone" and steps[1]["gate"] == "auto"
+    assert [s["role"] for s in steps] == ["researcher", "architect", "planner", "spec-writer", "coder"]
+    researcher, architect, planner, spec_writer, coder = steps
+    for step, output, inputs in ((researcher, "research.md", ["idea.md"]),
+                                 (architect, "architecture.md", ["idea.md", "research.md"])):
+        assert step["deep"] is True and step["check"] == "notes" and step["gate"] == "auto"
+        assert step["critic"] == "plan-critic" and step["cap"] == 2
+        assert step["output"] == output and step["inputs"] == inputs
+    assert planner["inputs"] == ["idea.md", "research.md", "architecture.md"]
+    assert not any(s["deep"] for s in (planner, spec_writer, coder))
+    assert coder["check"] == "code" and "specs/{id}.md" in coder["inputs"]
+    assert planner["critic"] == spec_writer["critic"] == "plan-critic"
+    assert spec_writer["each"] == "milestone" and spec_writer["gate"] == "auto"
     for step in steps:
         assert (agentflow.HOME / "agents" / f"af-{step['role']}.md").exists()
         if step["critic"]:
             assert (agentflow.HOME / "agents" / f"af-{step['critic']}.md").exists()
-    assert len(steps) == 3
+
+
+@pytest.mark.parametrize("role, model, tools, mode, turns", [
+    ("researcher", "sonnet", "Read, Grep, Glob, WebSearch, WebFetch", "default", 40),
+    ("architect", "opus", "Read, Grep, Glob", None, 30),
+])
+def test_deep_agent_settings(role, model, tools, mode, turns):
+    assert agentflow.agent_setting(role, "name") == f"af-{role}"
+    assert agentflow.agent_setting(role, "model") == model
+    assert agentflow.agent_setting(role, "tools") == tools
+    assert agentflow.agent_setting(role, "permissionMode") == mode
+    assert agentflow.max_turns(role) == turns
+
+
+def test_researcher_command_allows_web_tools(tmp_path, fake):
+    args = fake(result())
+    agentflow.call("researcher", "x", tmp_path)
+    argv = json.loads(args.read_text())["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == "default"
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob,WebSearch,WebFetch"
 
 
 def test_pipeline_fills_defaults_and_rejects_missing_keys(tmp_path):
@@ -167,6 +194,8 @@ def test_spec_writer_agent():
 def test_critic_prompt_scopes_by_document_type():
     text = agent_text("plan-critic")
     assert "# Overview to review" in text and "# Spec to review: <id>" in text
+    assert "# Notes to review: <file>" in text
+    assert "notes" in agentflow.agent_setting("plan-critic", "description")
     assert "Work that other milestones own is not missing" in text
     assert "task rules do not apply" in text
     assert "planned" in text

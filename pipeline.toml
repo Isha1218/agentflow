@@ -1,10 +1,29 @@
 # Planning steps, in order. Adding a role = a new agents/af-<role>.md + a step here.
-# check: script checks for "overview" or "spec". each = "milestone": once per milestone.
+# check: script checks for "overview", "spec" or "notes". each = "milestone": once per milestone.
+# deep = true: runs only with `agentflow run --deep`.
 # gate: "always" waits for you; "auto" goes ahead when the critic is OK and the overview is unchanged.
 
 [[step]]
-role = "planner"
+role = "researcher"
 inputs = ["idea.md"]
+output = "research.md"
+critic = "plan-critic"
+check = "notes"
+deep = true
+gate = "auto"
+
+[[step]]
+role = "architect"
+inputs = ["idea.md", "research.md"]
+output = "architecture.md"
+critic = "plan-critic"
+check = "notes"
+deep = true
+gate = "auto"
+
+[[step]]
+role = "planner"
+inputs = ["idea.md", "research.md", "architecture.md"]
 output = "overview.md"
 critic = "plan-critic"
 check = "overview"
