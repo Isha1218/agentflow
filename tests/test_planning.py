@@ -222,6 +222,40 @@ def test_non_empty_repo_lists_files(target, agents, monkeypatch):
     assert "1 files. Top level: app.py" in calls[0][1]
 
 
+# ----- notes files -----
+
+def notes_job(name="research.md", inputs=("idea.md",)):
+    step = {"role": "planner", "inputs": list(inputs), "output": name, "critic": "plan-critic",
+            "check": "notes", "gate": "auto", "cap": 2, "each": None}
+    return {"step": step, "out": name, "milestone": None}
+
+
+def test_context_skips_missing_inputs(tmp_path):
+    (tmp_path / "idea.md").write_text("the idea")
+    text = agentflow.context(notes_job(inputs=["idea.md", "research.md"]), tmp_path, tmp_path)
+    assert "# idea.md" in text and "the idea" in text
+    assert "research.md" not in text
+
+
+def test_critic_label_for_notes():
+    assert agentflow.critic_label(notes_job()) == "# Notes to review: research.md"
+    assert agentflow.critic_label(notes_job("architecture.md")) == "# Notes to review: architecture.md"
+
+
+def test_approve_at_escalated_notes_gate_needs_no_milestones(tmp_path, agents, monkeypatch, capsys):
+    script, calls = agents
+    script["planner"] = ["Some notes.\n", "Some notes.\n"]
+    script["plan-critic"] = [BLOCK, BLOCK]
+    (tmp_path / "idea.md").write_text("idea")
+    job = notes_job()
+    assert agentflow.run_step(job, tmp_path, tmp_path) == BLOCK["blocking"]
+    answers(monkeypatch, "approve")
+    assert agentflow.gate(job, tmp_path, tmp_path) == "approved"
+    assert not (tmp_path / "milestones.json").exists()
+    out = capsys.readouterr().out
+    assert f"research.md: {tmp_path / 'research.md'}" in out and "cannot approve" not in out
+
+
 # ----- script checks before the critic -----
 
 def test_long_overview_is_fixed_before_critic(target, agents, monkeypatch):
