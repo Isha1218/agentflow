@@ -42,22 +42,30 @@ def commit_file(name, message=None, decisions="None"):
 class Agents:
     """Scripted agents. Coder entries are callables run in the coder's cwd.
     coder_by_task maps a task key to its own list; other coder calls pop `coder` in order.
-    pr_critic entries are verdicts, exceptions or callables of cwd that return one; when empty it passes."""
+    pr_critic entries are verdicts, exceptions or callables of cwd that return one; when empty it passes.
+    researcher, architect and plan_critic entries are popped in order; when empty they give notes or pass."""
 
     def __init__(self):
         self.calls = []
         self.coder = []
         self.coder_by_task = {}
         self.pr_critic = []
+        self.plan_critic = []
+        self.researcher = []
+        self.architect = []
         self.ids = {"m1": ["m1"], "m2": ["m2"]}
 
     def __call__(self, role, prompt, run_dir, schema=None, cwd=None, session=None, model=None):
         self.calls.append({"role": role, "prompt": prompt, "cwd": cwd, "model": model,
                            "session": dict(session) if session is not None else None})
+        if role == "researcher":
+            return self.researcher.pop(0) if self.researcher else "Prior art: https://example.com/prior\n"
+        if role == "architect":
+            return self.architect.pop(0) if self.architect else "Design: keep it in one file.\n"
         if role == "planner":
             return overview()
         if role == "plan-critic":
-            return PASS
+            return self.plan_critic.pop(0) if self.plan_critic else PASS
         if role == "spec-writer":
             mid = re.search(r'"id": "(m\d)"', prompt.split("# Milestone")[-1]).group(1)
             return spec(mid)
