@@ -11,8 +11,8 @@ Each agent is one file in `agents/`. Its settings (model, tools, turn limit) liv
 | planner | Opus | read code | the idea | overview: goals, architecture, milestones |
 | spec-writer | Opus | read code | overview, earlier specs, code so far | a spec for one milestone |
 | critic | Sonnet | read only | the overview or a spec, labelled so it knows which | yes, or no with a list of problems |
-| coder | Sonnet (Opus on the last try) | edit, run commands, in its own worktree | the milestone's spec and tasks | commits, plus any decisions it made |
-| code critic | Sonnet | read, see the diff | the diff, the task, its spec | yes, or no with a list of problems |
+| coder | Sonnet (Opus on the last try) | edit, run commands, in its own worktree | one task and its spec section | commits, plus any decisions it made |
+| code critic (`af-pr-critic`) | Sonnet | read only | the diff, the task, its spec section | yes, or no with a list of problems |
 | research, architect, writer | Sonnet / Opus | read, search the web | the idea | notes merged into the overview (M5, `--deep` only) |
 
 Agents never talk to each other directly. They read and write files in the run folder.
@@ -50,37 +50,59 @@ If a coder makes a choice the spec did not cover, the script adds it to the spec
 
 ## How code gets merged
 
+Each task gets its own worktree, branch and PR into the feature branch, `af/<run>`.
+
 ```mermaid
 flowchart LR
-    A[Coder writes<br>or fixes code] --> B{Local tests<br>and lint pass?}
+    A[Coder writes<br>or fixes code] --> B{Local checks<br>and CI pass?}
     B -- no --> A
-    B -- yes --> C[Push and open PR]
-    C --> D{CI passes?}
-    D -- no --> A
-    D -- yes --> E{Code critic happy?}
+    B -- yes --> E{Code critic<br>happy?}
     E -- no --> A
-    E -- yes --> F[Merge into feature branch]
+    E -- yes --> S[Sync with<br>af/run]
+    S --> F[Merge task PR]
 ```
 
 - The critic never sees code that fails tests.
+- Sync merges the latest `af/<run>` into the task. A new commit means checks, CI and critic run again.
 - A merge needs CI and the critic to approve the **same** commit. The script checks this.
 - CI must report exactly `pass`. A check that merely exists does not count.
 - If CI never reports within 15 minutes, the script stops and asks you.
-- The whole CI phase shares one retry budget, so CI can never loop forever.
+- Each task has one retry budget for checks and CI. The final PR has its own.
 
-Branch names, worktree order, and how `resume` works are decided in each milestone's spec.
+## Parallel tasks
+
+Up to `max_parallel` tasks of a milestone run at once, each in its own thread. A task starts once its deps are merged. Lines a task prints start with its name, like `[m1-t2]`.
+
+Set `max_parallel = 1` if checks share a port or a file.
+
+| Lock | Lets one thread at a time |
+|---|---|
+| merge | sync and merge a task, or push `af/<run>` |
+| git | run a git command from the script |
+| state | write `state.json`, spec decisions, `escalation.md` or `cost.jsonl` |
 
 ## Stopping and resuming
 
-`agentflow resume <run>` continues a run that stopped. It skips finished milestones.
+`agentflow resume <run>` continues a run that stopped. It skips finished milestones and merged tasks.
+
+The first stop decides how the run ends. No new task starts. Running tasks stop before their next agent call, check run, CI poll or merge.
+
+| First stop | What happens |
+|---|---|
+| Ctrl-C | The run is saved as interrupted. A second Ctrl-C exits at once. |
+| Usage limit | Same, and it prints when the limit resets |
+| Escalation | The run is saved as escalated |
+| Other error | It prints the error and exits |
+
+After an escalation or usage limit, agent calls already running finish first.
 
 | How it stopped | What resume does |
 |---|---|
-| You pressed Ctrl-C | Continues where it was. Retries used so far still count. |
+| Ctrl-C or usage limit | Continues where it was. Retries used so far still count. |
 | It escalated | You fix the cause first. Resume then gets a fresh retry budget. |
 | You fixed the code yourself | If the checks now pass, no agent is called. |
 
-The coder's session id is saved before each call, so even an interrupted coder picks up where it was.
+Each task's coder session id is saved before each call, so even an interrupted coder picks up where it was.
 
 ## Retry limits
 
@@ -90,10 +112,10 @@ When a limit is hit, the script beeps, writes `escalation.md`, and waits for you
 |---|---|
 | Critic says no to the overview or a spec | 2 (3 with `--deep`) |
 | Task list is broken JSON | 2 fixes, before the critic sees it |
-| Tests, lint, or CI fail | 3, then 1 more with a stronger model |
-| Code critic says no | 2 |
+| Tests, lint, or CI fail | 3, then 1 more with a stronger model, per task |
+| Code critic says no | 2 rounds: one fix, then escalate |
 | Merge conflict | 1 |
-| Coders running at once | 3 |
+| Coders running at once | `max_parallel`, default 3 |
 
 ## Writing quality
 
@@ -112,14 +134,15 @@ These arrive with the overview and spec writers in M2.
 
 ```
 your-repo/.agentflow/
-  config.toml      test command, lint command, CI check name, base branch
+  config.toml      test and lint commands, CI check name, base branch, max_parallel
   pipeline.toml    which agents run, in what order
   decisions.md     choices and lessons, shared across runs
   runs/<date>-<idea>/       not committed
     idea.md  overview.md  milestones.json
     specs/<id>.md  specs/<id>.tasks.json  verdicts/  code/<id>.md
-    state.json  cost.jsonl  escalation.md  pr_body.md
-your-repo-af/<run>/            the worktree, on branch af/<run>
+    state.json  cost.jsonl  escalation.md  pr_body*.md
+your-repo-af/<run>/            the run's worktree, on branch af/<run>
+your-repo-af/<run>--<task>/    a task's worktree, removed after its merge
 your-repo/docs/specs/<run>/    copy of each spec, committed on the branch
 ```
 
@@ -138,6 +161,7 @@ Adding an agent means a new file in `agents/` and a line in `pipeline.toml`. No 
 - Every call is logged in `cost.jsonl` with its model and estimated cost.
 - Planning a small idea costs about $0.40: overview plus two milestone specs (M2 real run).
 - Each milestone spec adds about $0.15.
+- Coding: a 2-milestone todo CLI cost $0.98 (M3). A 3-task milestone with parallel coders and the code critic cost $0.88 (M4).
 - There is no spending cap. Retry limits stop runaway runs.
 
 ## What we learned about Claude Code (M0)
@@ -153,7 +177,7 @@ Some agent settings don't work when an agent runs headless:
 | permissionMode | no | the script passes `--permission-mode` and `--allowedTools` from the agent file |
 | `--session-id` | yes | agentflow picks the coder's session id, so it can always resume it |
 
-Also: `/code-review` works headless but costs about 7× our critic. We decide on it in M4.
+Also: `/code-review` works headless but costs about 7× our critic, so we don't use it.
 
 ## Milestones in detail
 
@@ -163,7 +187,7 @@ Also: `/code-review` works headless but costs about 7× our critic. We decide on
 | M1 | One command turns an idea into a spec you can approve. **Done.** |
 | M2 | An approved overview leads to a milestone spec that goes ahead on its own when clean, and stops for you when it changes the overview. Writing checks run. **Done.** |
 | M3 | All milestones become one green PR. Failing tests never count as done. Coder decisions land in the spec. `resume` continues a stopped run. **Done.** |
-| M4 | A 3-task milestone ends as one PR. Merge conflicts are fixed or escalated, never left for you. |
+| M4 | A 3-task milestone ends as one PR. Merge conflicts are fixed or escalated, never left for you. **Done.** |
 | M5 | `--deep` adds research and architecture. A second run uses what the first learned. |
 
 ## How we build agentflow
@@ -180,7 +204,7 @@ The same way it builds things:
 Tell us if you disagree.
 
 - Run from a terminal, not inside a Claude session.
-- Coders use Sonnet unless a task is marked hard.
+- Coders use Sonnet, and Opus on the last try.
 - Task PRs merge into a feature branch on their own. You review one final PR.
 - Up to 3 coders at once.
 - A beep when it needs you.

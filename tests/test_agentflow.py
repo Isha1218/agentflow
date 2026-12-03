@@ -1,3 +1,5 @@
+import datetime
+import io
 import json
 import re
 import sys
@@ -190,3 +192,64 @@ def test_new_session_uses_session_id_and_error_keeps_subtype(tmp_path, fake):
     argv = json.loads(args.read_text())["argv"]
     assert e.value.subtype == "error_max_turns" and session["id"] == "s9"
     assert argv[argv.index("--session-id") + 1] == "s9" and "--resume" not in argv
+
+
+@pytest.mark.parametrize("text, resets", [
+    ("5-hour limit reached ∙ resets 3pm", "3pm"),
+    ("You've hit your limit · resets 3pm (Europe/London)", "3pm (Europe/London)"),
+    ("noise\nYOU'VE HIT YOUR LIMIT · resets 3pm\nmore noise", "3pm"),
+    ('{"result": "5-hour limit reached ∙ resets 3pm", "x": 1}', "3pm"),
+    ("Claude AI usage limit reached", "at an unknown time"),
+    ("Claude AI usage limit reached|soon", "at an unknown time"),
+    ("Claude AI usage limit reached|99999999999999999999", "at an unknown time"),
+    ("API Error: 500 internal server error", None),
+    ("rate limited, try again", None),
+    ("", None),
+])
+def test_usage_limit_table(text, resets):
+    assert agentflow.usage_limit(text) == resets
+
+
+def test_usage_limit_epoch_is_local_time():
+    want = datetime.datetime.fromtimestamp(1764694800).strftime("%Y-%m-%d %H:%M")
+    assert agentflow.usage_limit("Claude AI usage limit reached|1764694800") == want
+
+LIMIT = "5-hour limit reached ∙ resets 3pm"
+
+
+def test_call_limit_result_raises_and_logs_cost(tmp_path, fake):
+    fake(result(is_error=True, result=LIMIT))
+    with pytest.raises(agentflow.UsageLimit) as e:
+        agentflow.call("planner", "x", tmp_path)
+    assert e.value.resets == "3pm" and not isinstance(e.value, agentflow.AgentError)
+    assert json.loads((tmp_path / "cost.jsonl").read_text())["cost_usd"] == 0.01
+
+
+def test_call_limit_in_non_json_output_raises(tmp_path, fake):
+    fake(LIMIT)
+    with pytest.raises(agentflow.UsageLimit) as e:
+        agentflow.call("planner", "x", tmp_path)
+    assert e.value.resets == "3pm"
+
+
+def test_call_limit_only_in_stderr_raises(tmp_path, monkeypatch):
+    cli = tmp_path / "claude"
+    cli.write_text(f"#!/bin/sh\necho '{LIMIT}' >&2\nexit 1\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("AGENTFLOW_CLAUDE", str(cli))
+    with pytest.raises(agentflow.UsageLimit):
+        agentflow.call("planner", "x", tmp_path)
+
+
+def test_call_success_mentioning_the_limit_does_not_raise(tmp_path, fake):
+    fake(result(result=LIMIT))
+    assert agentflow.call("planner", "x", tmp_path) == LIMIT
+
+
+def test_cli_call_reports_the_limit(tmp_path, fake, monkeypatch):
+    fake(result(is_error=True, result=LIMIT))
+    monkeypatch.setattr("sys.stdin", io.StringIO("x"))
+    with pytest.raises(SystemExit) as e:
+        agentflow.main(["call", "planner", "--run", str(tmp_path)])
+    # a string code means exit status 1
+    assert e.value.code == "error: usage limit hit. it resets 3pm."

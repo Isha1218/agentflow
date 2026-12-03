@@ -40,11 +40,15 @@ def commit_file(name, message=None, decisions="None"):
 
 
 class Agents:
-    """Scripted agents. Coder entries are callables run in the coder's cwd."""
+    """Scripted agents. Coder entries are callables run in the coder's cwd.
+    coder_by_task maps a task key to its own list; other coder calls pop `coder` in order.
+    pr_critic entries are verdicts, exceptions or callables of cwd that return one; when empty it passes."""
 
     def __init__(self):
         self.calls = []
         self.coder = []
+        self.coder_by_task = {}
+        self.pr_critic = []
         self.ids = {"m1": ["m1"], "m2": ["m2"]}
 
     def __call__(self, role, prompt, run_dir, schema=None, cwd=None, session=None, model=None):
@@ -57,7 +61,15 @@ class Agents:
         if role == "spec-writer":
             mid = re.search(r'"id": "(m\d)"', prompt.split("# Milestone")[-1]).group(1)
             return spec(mid)
-        action = self.coder.pop(0)
+        if role == "pr-critic":
+            reply = self.pr_critic.pop(0) if self.pr_critic else PASS
+            reply = reply(cwd) if callable(reply) else reply
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+        queue = next((q for key, q in self.coder_by_task.items() if Path(cwd).name.endswith(f"--{key}")),
+                     self.coder)
+        action = queue.pop(0)
         result = action(cwd)
         if isinstance(result, BaseException):
             raise result
@@ -70,6 +82,14 @@ class Agents:
 import re  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_leftover_stop():
+    """STOP is global: a test that stops a run must not stop the next test."""
+    agentflow.reset_stop()
+    yield
+    agentflow.reset_stop()
+
+
 @pytest.fixture
 def agents(monkeypatch):
     a = Agents()
@@ -77,8 +97,9 @@ def agents(monkeypatch):
     return a
 
 
-@pytest.fixture
-def repo(tmp_path, monkeypatch):
+@pytest.fixture(params=[1, 3], ids=["p1", "p3"])
+def repo(tmp_path, monkeypatch, request):
+    """A project with an origin and a fake gh, run once with each max_parallel."""
     for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                  "GIT_COMMITTER_EMAIL": "t@t"}.items():
         monkeypatch.setenv(k, v)
@@ -89,6 +110,7 @@ def repo(tmp_path, monkeypatch):
     sh(proj, "git", "init", "-q", "-b", "main")
     (proj / "README.md").write_text("hi\n")
     agentflow.init(proj)
+    set_config(proj, max_parallel=request.param)
     sh(proj, "git", "add", "-A")
     sh(proj, "git", "commit", "-q", "-m", "init")
     sh(proj, "git", "remote", "add", "origin", str(origin))
@@ -99,6 +121,7 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_GH_LOG", str(log))
     monkeypatch.setenv("FAKE_GH_CHECKS", str(checks))
     monkeypatch.setattr(agentflow.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agentflow, "pause", lambda s: None)
     return proj
 
 
@@ -106,7 +129,8 @@ def set_config(proj, **kw):
     path = proj / ".agentflow" / "config.toml"
     text = path.read_text()
     for k, v in kw.items():
-        text = re.sub(rf'^{k} = .*$', f'{k} = "{v}"', text, flags=re.M)
+        value = v if isinstance(v, (int, float)) else f'"{v}"'
+        text = re.sub(rf'^{k} = .*$', f'{k} = {value}', text, flags=re.M)
     path.write_text(text)
 
 

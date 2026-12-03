@@ -2,6 +2,7 @@
 """agentflow: a generic runner that calls Claude Code agents headlessly."""
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -9,9 +10,15 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import uuid
+
+# Coders and checks run in the worktree, and leftover files get committed.
+# Without this, Python caches (__pycache__/*.pyc) end up in the PR.
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent
@@ -27,11 +34,46 @@ max_parallel = 3
 
 STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate"}
 
+# Task threads share the run folder and the git repo.
+STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation.md, cost.jsonl
+GIT_LOCK = threading.Lock()     # every git command the script runs
+MERGE_LOCK = threading.RLock()  # one task at a time syncs and merges, or pushes af/<run>
+
 
 class AgentError(Exception):
     def __init__(self, message, subtype=None):
         super().__init__(message)
         self.subtype = subtype
+
+
+class UsageLimit(Exception):
+    """The Claude usage limit was hit. Not an AgentError: a fresh session would not help."""
+    def __init__(self, resets):
+        super().__init__(resets)
+        self.resets = resets
+
+
+def usage_limit(text):
+    """The reset time named by a usage-limit message, or None if text is not one."""
+    m = re.search(r"(?:usage limit reached|limit reached|hit your limit)([^\n\"]*)", text, re.IGNORECASE)
+    if not m:
+        return None
+    rest, unknown = m.group(1), "at an unknown time"
+    if rest.startswith("|"):
+        try:
+            return datetime.datetime.fromtimestamp(int(rest[1:].strip())).strftime("%Y-%m-%d %H:%M")
+        except (ValueError, OverflowError, OSError):
+            return unknown
+    when = re.search(r"\bresets\s+(.*)", rest, re.IGNORECASE)
+    return (when.group(1).strip() if when else "") or unknown
+
+
+def check_usage_limit(*texts):
+    """Raise UsageLimit if any of a failed call's texts is a usage-limit message."""
+    for text in texts:
+        resets = usage_limit(text)
+        if resets:
+            raise UsageLimit(resets)
 
 
 def load_pipeline(path):
@@ -122,6 +164,7 @@ def call(role, prompt, run_dir, schema=None, cwd=None, session=None, model=None)
     try:
         out = json.loads(proc.stdout)
     except json.JSONDecodeError:
+        check_usage_limit(proc.stdout, proc.stderr)
         raise AgentError(f"af-{role}: no JSON output (exit {proc.returncode}): {proc.stderr.strip()[:500]}")
 
     run_dir = Path(run_dir)
@@ -135,12 +178,13 @@ def call(role, prompt, run_dir, schema=None, cwd=None, session=None, model=None)
         "subtype": out.get("subtype"),
         "session_id": out.get("session_id"),
     }
-    with open(run_dir / "cost.jsonl", "a") as f:
+    with STATE_LOCK, open(run_dir / "cost.jsonl", "a") as f:
         f.write(json.dumps(entry) + "\n")
     if session is not None and out.get("session_id"):
         session["id"] = out["session_id"]
 
     if out.get("is_error") or out.get("subtype") != "success":
+        check_usage_limit(str(out.get("result", "")), proc.stdout, proc.stderr)
         raise AgentError(f"af-{role}: {out.get('subtype')}: {str(out.get('result'))[:500]}", out.get("subtype"))
     if schema:
         if out.get("structured_output") is None:
@@ -307,16 +351,17 @@ def load_state(run_dir):
 
 def save_state(run_dir, **fields):
     """Merge fields into state.json (dict values merge one level) and write atomically."""
-    state = load_state(run_dir)
-    for key, value in fields.items():
-        if isinstance(value, dict) and isinstance(state.get(key), dict):
-            state[key] = {**state[key], **value}
-        else:
-            state[key] = value
-    tmp = run_dir / "state.json.tmp"
-    tmp.write_text(json.dumps(state, indent=1) + "\n")
-    tmp.replace(run_dir / "state.json")
-    return state
+    with STATE_LOCK:
+        state = load_state(run_dir)
+        for key, value in fields.items():
+            if isinstance(value, dict) and isinstance(state.get(key), dict):
+                state[key] = {**state[key], **value}
+            else:
+                state[key] = value
+        tmp = run_dir / "state.json.tmp"
+        tmp.write_text(json.dumps(state, indent=1) + "\n")
+        tmp.replace(run_dir / "state.json")
+        return state
 
 
 def read_config(target):
@@ -327,8 +372,75 @@ def read_config(target):
     return config
 
 
+def task_key(mid, tid):
+    return f"{mid}-{tid}"
+
+
+def load_task(run_dir, key):
+    """state['tasks'][key], or {} if the task has not started."""
+    return load_state(run_dir).get("tasks", {}).get(key, {})
+
+
+def save_task(run_dir, key, **fields):
+    """Merge fields into state['tasks'][key] and write atomically."""
+    with STATE_LOCK:
+        save_state(run_dir, tasks={key: {**load_task(run_dir, key), **fields}})
+
+
+def ready_tasks(tasks, state, mid, running):
+    """Tasks in list order that are not merged, not in running (task ids) and whose deps are all merged."""
+    saved = state.get("tasks", {})
+
+    def merged(tid):
+        return saved.get(task_key(mid, tid), {}).get("status") == "merged"
+
+    return [t for t in tasks if not merged(t["id"]) and t["id"] not in running and all(map(merged, t["deps"]))]
+
+
+def parallel(config):
+    """How many tasks may run at once."""
+    n = config.get("max_parallel")
+    if type(n) is not int or n < 1:
+        raise RuntimeError("max_parallel must be a whole number of 1 or more")
+    return n
+
+
 class Stop(Exception):
     """The run stopped and can be resumed (escalated)."""
+
+
+STOP = threading.Event()  # set by the first stop; every task then stops at its next checkpoint
+STOPPED = []              # the error of that first stop: it decides how the run ends
+
+
+def stop_all(error):
+    """Stop every task because of error. True if this is the first stop."""
+    with STATE_LOCK:
+        if STOP.is_set():
+            return False
+        STOPPED.append(error)
+        STOP.set()
+        return True
+
+
+def reset_stop():
+    STOPPED.clear()
+    STOP.clear()
+
+
+class Interrupted(Exception):
+    """A task saw that the run is stopping. Its state is already saved."""
+
+
+def checkpoint():
+    """A safe place to stop: before an agent call, a check run or the next CI poll, and after the merge lock."""
+    if STOP.is_set():
+        raise Interrupted()
+
+
+def pause(seconds):
+    """Sleep, but wake at once on a stop."""
+    STOP.wait(seconds)
 
 
 # ---------- Phase 1: planning ----------
@@ -496,17 +608,23 @@ def run_step(job, run_dir, cwd):
 
 
 def escalate(run_dir, what, issues=None, report=None, stop=False):
-    """Write escalation.md and beep. stop=True also marks the run stopped (resumable) and raises Stop."""
+    """Write escalation.md and beep. stop=True also marks the run stopped (resumable) and raises Stop.
+    After another stop it writes nothing and raises Interrupted: the failure may be a side effect."""
     text = f"# Escalation\n\n{what}\n\n"
     for b in issues or []:
         text += f"- **{b['where']}**: {b['issue']}\n  - fix: {b['fix']}\n"
     if report:
         text += f"```\n{report.strip()[-4000:]}\n```\n"
-    (run_dir / "escalation.md").write_text(text)
+    error = Stop()
+    with STATE_LOCK:
+        checkpoint()
+        (run_dir / "escalation.md").write_text(text)
+        if stop:
+            save_state(run_dir, status="escalated", stopped="escalated")
+            stop_all(error)  # under the same lock, so a second escalation writes nothing
     print("\a" + text)
     if stop:
-        save_state(run_dir, status="escalated", stopped="escalated")
-        raise Stop()
+        raise error
 
 
 def total_cost(run_dir):
@@ -595,8 +713,14 @@ def slugify(text):
 
 # ---------- Phase 2: coding ----------
 
+def git_proc(cwd, *args):
+    """Run git, one command at a time across threads. Returns the finished process."""
+    with GIT_LOCK:
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
+
+
 def git(cwd, *args, check=True):
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    proc = git_proc(cwd, *args)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -613,10 +737,20 @@ def worktree_path(target, run_dir):
     return target.parent / f"{target.name}-af" / run_dir.name
 
 
+def task_branch(run_dir, key):
+    return f"af/{run_dir.name}--{key}"
+
+
+def task_worktree(wt, run_dir, key):
+    """Next to the run worktree wt."""
+    return Path(wt).parent / f"{run_dir.name}--{key}"
+
+
 def preflight(target, run_dir, config):
     """Cheap checks before any agent call. Raises RuntimeError with a readable message."""
+    parallel(config)
     branch, base = f"af/{run_dir.name}", config["base_branch"]
-    if subprocess.run(["git", "rev-parse", "--git-dir"], cwd=target, capture_output=True).returncode:
+    if git_proc(target, "rev-parse", "--git-dir").returncode:
         raise RuntimeError(f"{target} is not a git repo")
     if git(target, "rev-parse", "--verify", "--quiet", base, check=False) == "":
         raise RuntimeError(f"no branch '{base}' (set base_branch in .agentflow/config.toml)")
@@ -644,6 +778,7 @@ def make_worktree(target, run_dir, config):
 
 def run_checks(cwd, config):
     """Run test_cmd then lint_cmd. Returns (ok, report)."""
+    checkpoint()
     ok, report = True, ""
     cmds = [(k, config.get(k, "")) for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip()]
     if not cmds:
@@ -678,66 +813,99 @@ def coder_decisions(text):
 
 def append_decisions(spec_path, items):
     """Insert '- (coder) ...' bullets at the end of the spec's Decisions section, skipping duplicates."""
-    text = spec_path.read_text()
-    new = [f"- (coder) {i}" for i in items if f"- (coder) {i}" not in text]
-    if not new:
-        return 0
-    m = re.search(r"^## Overview changes", text, re.MULTILINE)
-    at = m.start() if m else len(text)
-    spec_path.write_text(text[:at].rstrip() + "\n" + "\n".join(new) + "\n\n" + text[at:])
-    return len(new)
+    with STATE_LOCK:
+        text = spec_path.read_text()
+        new = [f"- (coder) {i}" for i in items if f"- (coder) {i}" not in text]
+        if not new:
+            return 0
+        m = re.search(r"^## Overview changes", text, re.MULTILINE)
+        at = m.start() if m else len(text)
+        tmp = spec_path.with_name(spec_path.name + ".tmp")  # other tasks read the spec without the lock
+        tmp.write_text(text[:at].rstrip() + "\n" + "\n".join(new) + "\n\n" + text[at:])
+        tmp.replace(spec_path)
+        return len(new)
 
 
-def coder_call(run_dir, wt, mid, prompt, full_prompt, model=None):
-    """One coder call on milestone mid's session. Returns True if the coder finished its turn.
-    Decisions are added to the spec at once. A lost session falls back to a fresh one."""
-    saved = load_state(run_dir).get("sessions", {}).get(mid)
+def coder_call(run_dir, cwd, key, mid, prompt, full, model=None):
+    """One coder call. Returns True if the coder finished its turn.
+    With a task key, the session and `finished` live in state['tasks'][key]; with key=None (the final PR)
+    in state['sessions']['final'] and state['coder_finished']. Decisions go into specs/<mid>.md at once.
+    A lost session falls back to a fresh one, which gets `full` first."""
+    def record(session_id, finished=None):
+        if key:
+            save_task(run_dir, key, session=session_id, **({} if finished is None else {"finished": finished}))
+        else:
+            save_state(run_dir, sessions={"final": session_id},
+                       **({} if finished is None else {"coder_finished": finished}))
+
+    checkpoint()
+    saved = coder_session(run_dir, key)
     session = {"id": saved} if saved else {"id": str(uuid.uuid4()), "new": True}
-    # Save the id and coder_finished=False before the call, so an interrupt can resume it.
-    save_state(run_dir, sessions={mid: session["id"]}, coder_finished=False)
+    # Save the id and finished=False before the call, so an interrupt can resume it.
+    record(session["id"], False)
     try:
         try:
-            text = call("coder", prompt, run_dir, cwd=wt, session=session, model=model)
+            text = call("coder", prompt, run_dir, cwd=cwd, session=session, model=model)
         except AgentError as e:
-            if session.get("new") or e.subtype:
+            if session.get("new") or e.subtype or STOP.is_set():
                 raise
             print("  saved coder session not found; starting a fresh one")
             session = {"id": str(uuid.uuid4()), "new": True}
-            save_state(run_dir, sessions={mid: session["id"]})
-            text = call("coder", full_prompt + "\n" + prompt, run_dir, cwd=wt, session=session, model=model)
+            record(session["id"])
+            checkpoint()
+            text = call("coder", full + "\n" + prompt, run_dir, cwd=cwd, session=session, model=model)
     except AgentError as e:
-        save_state(run_dir, sessions={mid: session["id"]})
+        record(session["id"])
+        checkpoint()  # a coder killed by the stop is not a failure
         if e.subtype == "error_max_turns":
             return False
         raise
-    save_state(run_dir, sessions={mid: session["id"]}, coder_finished=True)
+    record(session["id"], True)
     n = append_decisions(run_dir / "specs" / f"{mid}.md", coder_decisions(text))
     if n:
         print(f"  {n} coder decision(s) added to specs/{mid}.md")
     return True
 
 
+def coder_session(run_dir, key):
+    """The saved coder session id of a task, or of the final PR when key is None."""
+    if key:
+        return load_task(run_dir, key).get("session")
+    return load_state(run_dir).get("sessions", {}).get("final")
+
+
+def resume_coder(run_dir, cwd, key, mid, message, full, model=None):
+    """Send message to the saved session. A session that does not exist yet also gets `full`."""
+    if not coder_session(run_dir, key):
+        message = full + "\n" + message
+    return coder_call(run_dir, cwd, key, mid, message, full, model)
+
+
 def verify(run_dir, wt, config, base, label):
     commit_leftovers(wt, f"{label}: uncommitted coder changes")
     if git(wt, "rev-parse", "HEAD") == base:
-        return False, "no commit since milestone start"
+        return False, "no commit since start"
     return run_checks(wt, config)
 
 
-def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label):
-    """Resume the coder until it finishes and checks pass. Shares state['retries']:
-    3 tries, then 1 on Opus. Returns (ok, report)."""
+def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label, key=None):
+    """Resume the coder until it finishes and checks pass: 3 tries, then 1 on Opus.
+    The budget is the task's `retries`, or state['retries'] when key is None. Returns (ok, report)."""
     while True:
-        tries = load_state(run_dir).get("retries", 0)
+        checkpoint()  # a stop must not use up a try
+        tries = (load_task(run_dir, key) if key else load_state(run_dir)).get("retries", 0)
         if tries >= 4:
             return False, report
         tries += 1
-        save_state(run_dir, retries=tries)
+        if key:
+            save_task(run_dir, key, retries=tries)
+        else:
+            save_state(run_dir, retries=tries)
         model = "opus" if tries == 4 else None
         print(f"  coder fix {tries}/3{' (opus)' if model else ''}")
         message = section("Checks failed or work is unfinished", report) + \
-            "Fix it and finish any remaining tasks. Commit. End with ## Decisions.\n"
-        finished = coder_call(run_dir, wt, mid, message, full_prompt, model)
+            "Fix it and finish the work. Commit. End with ## Decisions.\n"
+        finished = resume_coder(run_dir, wt, key, mid, message, full_prompt, model)
         ok, report = verify(run_dir, wt, config, base, label)
         if not finished:
             report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
@@ -746,41 +914,421 @@ def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label):
             return True, report
 
 
-def coder_prompt(job, run_dir, wt, config):
+def task_prompt(job, task, run_dir, cwd, config):
+    mid = job["milestone"]["id"]
     checks = "\n".join(f"- {k}: `{config[k]}`" for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip())
-    return context(job, run_dir, wt) + section("Checks you must pass", checks or "none configured") + \
-        f"Implement milestone {job['milestone']['id']} now, task by task, committing as you go.\n"
+    return context(job, run_dir, cwd) + section("Checks you must pass", checks or "none configured") + \
+        task_sections(run_dir, mid, task) + \
+        f"Implement task `{task['id']}` only. Commit as `{mid} {task['id']}: {task['title']}`.\n"
 
 
-def code_milestone(step, m, run_dir, wt, config, resumed=False):
-    job = {"step": step, "out": step["output"].format(id=m["id"]), "milestone": m}
-    full = coder_prompt(job, run_dir, wt, config)
-    state = load_state(run_dir)
-    if resumed and state.get("phase") == "code" and state.get("milestone") == m["id"]:
-        base = state["base"][m["id"]]
-        commit_leftovers(wt, f"{m['id']}: uncommitted changes before resume")
-        ok, report = verify(run_dir, wt, config, base, m["id"])
-        if not (ok and state.get("coder_finished")):
-            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"])
-    else:
-        base = git(wt, "rev-parse", "HEAD")
-        save_state(run_dir, status="coding", phase="code", milestone=m["id"], base={m["id"]: base},
-                   retries=0, coder_finished=False)
-        print(f"step coder -> {job['out']}")
-        finished = coder_call(run_dir, wt, m["id"], full, full)
-        ok, report = verify(run_dir, wt, config, base, m["id"])
-        if not finished:
-            report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
-        if not (ok and finished):
-            print("  checks failed" if finished else "  coder ran out of turns")
-            ok, report = fix_loop(run_dir, wt, config, m["id"], base, report, full, m["id"])
+MAX_DIFF = 100_000
+
+
+def task_diff(run_dir, twt):
+    """The task's own changes: the three-dot diff against the latest af/<run>, cut when very long."""
+    branch = f"af/{run_dir.name}"
+    git(twt, "fetch", "-q", "origin", branch)
+    proc = git_proc(twt, "diff", f"origin/{branch}...HEAD")
+    if proc.returncode:
+        raise RuntimeError(f"git diff origin/{branch}...HEAD: {proc.stderr.strip()}")
+    if len(proc.stdout) <= MAX_DIFF:
+        return proc.stdout
+    return proc.stdout[:MAX_DIFF] + f"\n\n[diff cut at {MAX_DIFF:,} characters; read the files in the worktree]\n"
+
+
+def task_sections(run_dir, mid, task):
+    """The task and its spec section, as the coder and the code critic see them."""
+    spec = (run_dir / "specs" / f"{mid}.md").read_text()
+    return section("Your task", json.dumps(task, indent=2)) + \
+        section("Spec section", f"## {task['section']}\n\n{spec_section_text(spec, task['section'])}")
+
+
+def review_prompt(job, task, run_dir, twt):
+    mid = job["milestone"]["id"]
+    return context(job, run_dir, twt) + task_sections(run_dir, mid, task) + \
+        f"# Task diff to review: {task_key(mid, task['id'])}\n\n{task_diff(run_dir, twt)}"
+
+
+def start_task(run_dir, wt, key):
+    """Return the task's worktree: a new one from af/<run>, or the saved one, re-added if missing."""
+    branch, twt = task_branch(run_dir, key), task_worktree(wt, run_dir, key)
+    saved = load_task(run_dir, key)
+    if saved and twt.exists():
+        return twt
+    git(wt, "worktree", "prune")
+    has_branch = bool(git(wt, "branch", "--list", branch))
+    if not saved:
+        for name, taken in ((branch, has_branch), (twt, twt.exists())):
+            if taken:
+                escalate(run_dir, f"{name} exists", stop=True)
+    if saved and has_branch:
+        git(wt, "worktree", "add", "-q", str(twt), branch)
+        return twt
+    # State first: an interrupt before the worktree exists lands here again.
+    base = git(wt, "rev-parse", f"af/{run_dir.name}")  # read once: another task's merge can move it
+    save_task(run_dir, key, status="coding", base=base, session=None, finished=False,
+              retries=saved.get("retries", 0), conflicts=saved.get("conflicts", 0))
+    git(wt, "worktree", "add", "-q", "-b", branch, str(twt), base)
+    return twt
+
+
+def local_gate(run_dir, twt, config, key, mid, full, label, ran_out=False):
+    """Local checks on the task, with coder fixes within the task's budget. Escalates if they stay red."""
+    base = load_task(run_dir, key)["base"]
+    ok, report = verify(run_dir, twt, config, base, label)
+    finished = load_task(run_dir, key).get("finished")
+    if ran_out:
+        report = "You ran out of turns before finishing. Continue the remaining tasks.\n\n" + report
+    if ok and finished:
+        print("  checks pass")
+        return
+    print("  checks failed" if finished else "  coder did not finish")
+    ok, report = fix_loop(run_dir, twt, config, mid, base, report, full, label, key)
     if not ok:
-        escalate(run_dir, f"Milestone {m['id']}: checks still fail after 3 tries and 1 on Opus.", report=report, stop=True)
-    commits = git(wt, "rev-list", "--count", f"{base}..HEAD")
-    (run_dir / job["out"]).parent.mkdir(parents=True, exist_ok=True)
-    (run_dir / job["out"]).write_text(f"# {m['id']}\n\n{commits} commits since {base[:7]}\n\n{report[-2000:]}\n")
-    print(f"  {m['id']}: {commits} commits")
-    save_state(run_dir, milestones={m["id"]: "coded"}, phase=None, milestone=None)
+        escalate(run_dir, f"Task {key}: checks still fail after 3 tries and 1 on Opus.", report=report, stop=True)
+
+
+def push_run_branch(run_dir, wt):
+    """Push af/<run> so a task PR has a base. First take in commits that origin already has."""
+    with MERGE_LOCK:  # a push of a stale af/<run> would race a merge and be rejected
+        checkpoint()
+        if git(wt, "ls-remote", "--heads", "origin", f"af/{run_dir.name}"):
+            ff_run_branch(run_dir, wt)
+        push(run_dir, wt, f"af/{run_dir.name}", quiet=True)
+
+
+def task_pr_body(run_dir, mid, task):
+    spec = (run_dir / "specs" / f"{mid}.md").read_text()
+    return (f"{task['title']}\n\n## Spec section: {task['section']}\n\n"
+            f"{spec_section_text(spec, task['section'])[:50000]}\n\n## Test\n\n{task['test']}\n")
+
+
+def open_task_pr(run_dir, twt, key, mid, task):
+    """Open the task PR into af/<run>, or reuse the saved or existing one."""
+    branch = task_branch(run_dir, key)
+    pr = load_task(run_dir, key).get("pr")
+    if not pr:
+        code, out, _ = gh(twt, "pr", "list", "--head", branch, "--json", "url", "-q", ".[0].url")
+        pr = out if code == 0 and out.startswith("http") else None
+    if not pr:
+        body = run_dir / f"pr_body_{key}.md"
+        body.write_text(task_pr_body(run_dir, mid, task))
+        code, out, err = gh(twt, "pr", "create", "--base", f"af/{run_dir.name}", "--head", branch,
+                            "--title", f"{mid} {task['id']}: {task['title']}"[:250], "--body-file", str(body))
+        if code:
+            escalate(run_dir, f"Task {key}: gh pr create failed.", report=err or out, stop=True)
+        pr = out.splitlines()[-1]
+    save_task(run_dir, key, pr=pr)
+    print(f"  task PR: {pr}")
+    return pr
+
+
+def task_ci(run_dir, wt, twt, config, key, mid, task, full, label):
+    """Push, open the task PR and poll CI, fixing failures. Saves the SHA that passed."""
+    name = config.get("ci_check_name", "").strip()
+    while True:
+        save_task(run_dir, key, status="ci")
+        push_run_branch(run_dir, wt)
+        push(run_dir, twt, task_branch(run_dir, key))
+        pr = open_task_pr(run_dir, twt, key, mid, task)
+        if name:
+            result, report = wait_ci(twt, pr, name)
+            if result == "stuck":
+                escalate(run_dir, f"Task {key}: CI did not reach pass.", report=report, stop=True)
+            if result == "fail":
+                print(f"  ci {name}: fail")
+                head = git(twt, "rev-parse", "HEAD")
+                ok, report = fix_loop(run_dir, twt, config, mid, head, "CI failed:\n" + report, full, label, key)
+                if not ok:
+                    escalate(run_dir, f"Task {key}: CI still fails after 3 tries and 1 on Opus.",
+                             report=report, stop=True)
+                continue
+        save_task(run_dir, key, passed_sha=git(twt, "rev-parse", "HEAD"))
+        return
+
+
+def review_task(run_dir, job, twt, key, mid, task, full):
+    """Run af-pr-critic on HEAD. True on a pass, which saves critic_sha. The first no resumes the coder
+    and returns False; a second no escalates."""
+    save_task(run_dir, key, status="review")
+    head = git(twt, "rev-parse", "HEAD")
+    if load_task(run_dir, key).get("critic_sha") == head:
+        return True
+    prompt = review_prompt(job, task, run_dir, twt)
+    checkpoint()
+    try:
+        verdict = call("pr-critic", prompt, run_dir, schema=VERDICT_SCHEMA, cwd=twt)
+    except AgentError as e:
+        escalate(run_dir, f"Task {key}: af-pr-critic failed", report=str(e), stop=True)
+    vdir = run_dir / "verdicts"
+    vdir.mkdir(exist_ok=True)
+    n = len(list(vdir.glob(f"{key}-r[0-9]*.json"))) + 1
+    (vdir / f"{key}-r{n}.json").write_text(json.dumps(verdict, indent=2))
+    blocking = verdict["blocking"]
+    if verdict["verdict"] == "pass" or not blocking:
+        print("  pr-critic: pass")
+        save_task(run_dir, key, critic_sha=head)
+        return True
+    print(f"  pr-critic: no ({len(blocking)} blocking)")
+    if load_task(run_dir, key).get("critic_rounds", 0) >= 1:
+        escalate(run_dir, f"Task {key}: the code critic still says no after 2 rounds.", blocking, stop=True)
+    print("  coder fixes critic issues")
+    items = "".join(f"{b['where']}: {b['issue']} → {b['fix']}\n" for b in blocking)
+    message = section("The code critic said no", items) + "Fix these. Commit. End with ## Decisions.\n"
+    resume_coder(run_dir, twt, key, mid, message, full)
+    # Counted after the call, so an interrupted fix does not use up the one try.
+    save_task(run_dir, key, critic_rounds=1)
+    return False
+
+
+def task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job, ran_out=False):
+    """Local checks, then CI, then the code critic, until all three accept the same HEAD."""
+    while True:
+        local_gate(run_dir, twt, config, key, mid, full, label, ran_out)
+        task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
+        if review_task(run_dir, job, twt, key, mid, task, full):
+            return
+        ran_out = not load_task(run_dir, key).get("finished")
+
+
+def merging(cwd):
+    return bool(git(cwd, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", check=False))
+
+
+def unresolved(cwd, files):
+    """True if the index has unmerged entries or one of files still has conflict markers."""
+    if git(cwd, "diff", "--name-only", "--diff-filter=U"):
+        return True
+    return any(re.search(r"^(<<<<<<<|>>>>>>>) ", (Path(cwd) / f).read_text(errors="ignore"), re.MULTILINE)
+               for f in files if (Path(cwd) / f).is_file())
+
+
+def finish_merge(cwd):
+    """Commit a resolved merge that was left uncommitted."""
+    if merging(cwd):
+        git(cwd, "add", "-A")
+        git(cwd, "commit", "-q", "--no-edit")
+
+
+def settle_merge(run_dir, twt, key):
+    """A merge left open in the task worktree: commit it if resolved. If the coder was interrupted,
+    abort it so sync runs again. Otherwise it is a human's work: escalate and keep it."""
+    if not merging(twt):
+        return
+    if not unresolved(twt, git(twt, "diff", "--name-only", "HEAD").splitlines()):
+        finish_merge(twt)
+    elif not load_task(run_dir, key).get("finished"):
+        git(twt, "merge", "--abort")
+        save_task(run_dir, key, finished=True)  # the task itself was finished before sync
+    else:
+        escalate(run_dir, f"Task {key}: finish the merge in {twt}, then resume.", stop=True)
+
+
+def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
+    """Merge the latest af/<run> into the task. A new commit means the gate runs again.
+    A conflict resumes the coder once; after that it aborts the merge and escalates."""
+    branch = f"af/{run_dir.name}"
+    upstream = f"origin/{branch}"
+    save_task(run_dir, key, status="sync")
+    git(twt, "fetch", "-q", "origin", branch)
+    before = git(twt, "rev-parse", "HEAD")
+    proc = git_proc(twt, "merge", "-q", "--no-edit", upstream)
+
+    def give_up(why):
+        files_left = "\n".join(files)
+        git(twt, "merge", "--abort", check=False)
+        if git(twt, "rev-parse", "HEAD") != before:  # the coder committed a bad merge
+            git(twt, "reset", "-q", "--hard", before)
+        escalate(run_dir, f"Task {key}: {why}", report=files_left, stop=True)
+
+    if proc.returncode:
+        files = git(twt, "diff", "--name-only", "--diff-filter=U").splitlines()
+        if not files:
+            escalate(run_dir, f"Task {key}: git merge {upstream} failed.", report=proc.stderr or proc.stdout, stop=True)
+        if load_task(run_dir, key).get("conflicts", 0) >= 1:
+            give_up(f"merge conflict with {branch} again.")
+        print(f"  conflict with {branch}: {', '.join(files)}")
+        # If a stop lands before the coder finishes, settle_merge sees this and aborts the merge on resume.
+        save_task(run_dir, key, finished=False)
+        message = section("Merge conflict", f"Merging {upstream} into your branch conflicted in:\n" +
+                          "".join(f"- {f}\n" for f in files)) + \
+            "Resolve the conflicts, keeping the intent of both sides. git add the files and commit the merge. " \
+            "End with ## Decisions.\n"
+        resume_coder(run_dir, twt, key, mid, message, full)
+        # Counted after the call, so an interrupted fix does not use up the one try.
+        save_task(run_dir, key, conflicts=1)
+        if not unresolved(twt, files):
+            finish_merge(twt)
+        if unresolved(twt, files) or git_proc(twt, "merge-base", "--is-ancestor", upstream, "HEAD").returncode:
+            give_up(f"merge conflict with {branch} is not resolved.")
+    print(f"  synced with {branch}")
+    if git(twt, "rev-parse", "HEAD") != before:
+        task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job)
+
+
+def ff_run_branch(run_dir, wt):
+    """Fetch af/<run> and fast-forward the run worktree to it."""
+    branch = f"af/{run_dir.name}"
+    for args in (("fetch", "-q", "origin", branch), ("merge", "-q", "--ff-only", f"origin/{branch}")):
+        proc = git_proc(wt, *args)
+        if proc.returncode:
+            escalate(run_dir, f"{branch} has local commits: it cannot fast-forward.", report=proc.stderr, stop=True)
+
+
+def cleanup_task(run_dir, wt, key):
+    """After the PR merged: update the run worktree, drop the task's worktree and local branch."""
+    branch, twt = task_branch(run_dir, key), task_worktree(wt, run_dir, key)
+    ff_run_branch(run_dir, wt)
+    if twt.exists():
+        git(wt, "worktree", "remove", "--force", str(twt))
+    git(wt, "worktree", "prune")
+    if git(wt, "branch", "--list", branch):
+        git(wt, "branch", "-q", "-D", branch)
+    save_task(run_dir, key, status="merged")
+    print(f"  merged {key}")
+
+
+def merge_task(run_dir, wt, key):
+    """Merge the task PR, only if CI and the critic passed the same SHA and its head is still that SHA."""
+    task = load_task(run_dir, key)
+    if task.get("passed_sha") != task.get("critic_sha"):
+        escalate(run_dir, f"Task {key}: CI and critic passed different commits",
+                 report=f"ci: {task.get('passed_sha')}\ncritic: {task.get('critic_sha')}", stop=True)
+    git(wt, "fetch", "-q", "origin", f"af/{run_dir.name}")
+    commits = git(wt, "rev-list", "--count", "--no-merges", f"origin/af/{run_dir.name}..{task['passed_sha']}")
+    save_task(run_dir, key, status="merging", commits=int(commits))
+    code, out, err = gh(wt, "pr", "merge", task["pr"], "--merge", "--match-head-commit", task["passed_sha"])
+    if code:
+        escalate(run_dir, f"Task {key}: gh pr merge failed.", report=err or out, stop=True)
+    cleanup_task(run_dir, wt, key)
+
+
+def pr_merged(wt, pr):
+    return gh(wt, "pr", "view", pr, "--json", "state", "-q", ".state")[1] == "MERGED"
+
+
+def run_task(step, m, task, run_dir, wt, config):
+    """The whole flow of one task, starting from its saved state."""
+    mid = m["id"]
+    key, label = task_key(mid, task["id"]), f"{mid} {task['id']}"
+    job = {"step": step, "out": step["output"].format(id=mid), "milestone": m}
+    saved = load_task(run_dir, key)
+    if saved.get("status") == "merging" and pr_merged(wt, saved["pr"]):
+        with MERGE_LOCK:
+            checkpoint()
+            cleanup_task(run_dir, wt, key)  # stopped between the merge and the cleanup
+        return
+    resumed = bool(saved)
+    print(f"task {key}: {saved.get('status', 'coding')}")
+    twt = start_task(run_dir, wt, key)
+    full = task_prompt(job, task, run_dir, twt, config)
+    if resumed:
+        settle_merge(run_dir, twt, key)
+        commit_leftovers(twt, f"{label}: uncommitted changes before resume")
+    ran_out = False
+    if not load_task(run_dir, key).get("session"):
+        ran_out = not coder_call(run_dir, twt, key, mid, full, full)
+    task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job, ran_out)
+    with MERGE_LOCK:
+        checkpoint()
+        sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job)
+        merge_task(run_dir, wt, key)
+
+
+TASK = threading.local()  # .key: the task this thread works on; .partial: its unfinished output line
+
+
+class TaskOutput:
+    """stdout while tasks run: each line a task thread prints starts with [key]."""
+    def __init__(self, stream):
+        self.stream, self.lock = stream, threading.Lock()
+
+    def write(self, text):
+        key, out = getattr(TASK, "key", None), text
+        if key:  # whole lines only, so two tasks never share one
+            *lines, TASK.partial = (TASK.partial + text).split("\n")
+            out = "".join(f"[{key}] {line}\n" for line in lines)
+        with self.lock:
+            self.stream.write(out)
+        return len(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def task_thread(step, m, task, run_dir, wt, config):
+    """run_task in a pool thread. The first stop is kept for the main thread; later errors print one line."""
+    TASK.key, TASK.partial = task_key(m["id"], task["id"]), ""
+    try:
+        checkpoint()
+        run_task(step, m, task, run_dir, wt, config)
+    except Interrupted:
+        pass
+    except BaseException as e:  # also a KeyboardInterrupt, which counts as Ctrl-C
+        if not stop_all(e) and STOPPED[:1] != [e]:
+            if isinstance(e, UsageLimit):
+                why = "usage limit hit"  # the reset time is printed once, for the first stop
+            else:
+                why = " ".join(str(e).split()) or type(e).__name__
+            print(f"stopped: {why}")
+    finally:
+        if TASK.partial:
+            print()
+        TASK.key = None
+
+
+def run_tasks(step, m, tasks, run_dir, wt, config, workers):
+    """Run each task in a thread once its deps are merged. After a stop, wait for the running ones,
+    then raise the first stop's error. A second Ctrl-C exits without waiting."""
+    pool = ThreadPoolExecutor(workers)
+    running, interrupts = {}, 0  # future -> task id
+    with contextlib.redirect_stdout(TaskOutput(sys.stdout)):
+        while True:
+            try:
+                if not STOP.is_set():
+                    ready = ready_tasks(tasks, load_state(run_dir), m["id"], set(running.values()))
+                    for task in ready[:workers - len(running)]:
+                        running[pool.submit(task_thread, step, m, task, run_dir, wt, config)] = task["id"]
+                if not running:
+                    pool.shutdown()
+                    break
+                # The timeout lets Ctrl-C reach the main thread.
+                for done in wait(running, timeout=1, return_when=FIRST_COMPLETED).done:
+                    del running[done]
+            except KeyboardInterrupt:
+                interrupts += 1
+                if interrupts > 1:
+                    sys.stdout.flush()
+                    os._exit(130)  # state files are written atomically, so resume still works
+                stop_all(KeyboardInterrupt())
+    if STOPPED:
+        raise STOPPED[0]
+
+
+def code_milestone(step, m, run_dir, wt, config):
+    """Run the milestone's tasks, up to max_parallel at once, each once its deps are merged."""
+    mid = m["id"]
+    workers = parallel(config)
+    reset_stop()
+    path = run_dir / "specs" / f"{mid}.tasks.json"
+    save_state(run_dir, status="coding", phase="code", milestone=mid)
+    if not path.exists():
+        escalate(run_dir, f"specs/{mid}.tasks.json is missing: fix the Tasks block of specs/{mid}.md.", stop=True)
+    tasks = json.loads(path.read_text())
+    print(f"{mid}: coding ({len(tasks)} tasks, up to {workers} at once)")
+    run_tasks(step, m, tasks, run_dir, wt, config, workers)
+    saved = load_state(run_dir).get("tasks", {})
+    left = [key for t in tasks if saved.get(key := task_key(mid, t["id"]), {}).get("status") != "merged"]
+    if left:
+        escalate(run_dir, f"tasks {', '.join(left)} cannot start: check the deps in specs/{mid}.tasks.json.",
+                 stop=True)
+    out = run_dir / step["output"].format(id=mid)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rows = "".join(f"| {t['id']} {t['title'][:70]} | {saved[task_key(mid, t['id'])]['pr']} "
+                   f"| {saved[task_key(mid, t['id'])]['commits']} |\n" for t in tasks)
+    out.write_text(f"# {mid}\n\n| Task | PR | Commits |\n|---|---|---|\n{rows}")
+    save_state(run_dir, milestones={mid: "coded"}, phase=None, milestone=None)
 
 
 # ---------- Phase 3: pull request and CI ----------
@@ -809,18 +1357,22 @@ def copy_specs(run_dir, wt):
 
 def pr_body(run_dir, wt, repo_url, base_branch, short=False):
     name, branch = run_dir.name, f"af/{run_dir.name}"
-    log = [l.split(" ", 1) for l in git(wt, "log", "--format=%h %s", f"{base_branch}..HEAD").splitlines() if l]
+    log = git(wt, "log", "--no-merges", "--format=%h %s", f"{base_branch}..HEAD")
+    log = [l.split(" ", 1) for l in log.splitlines() if l]
+    saved = load_state(run_dir).get("tasks", {})
     used = set()
     body = f"Made by agentflow. Specs: [docs/specs/{name}/]({repo_url}/tree/{branch}/docs/specs/{name})\n"
     for m in json.loads((run_dir / "milestones.json").read_text()):
         spec_path = run_dir / "specs" / f"{m['id']}.md"
         tasks_path = run_dir / "specs" / f"{m['id']}.tasks.json"
         url = f"{repo_url}/blob/{branch}/docs/specs/{name}/{m['id']}.md"
-        body += f"\n## {m['id']}: {m['title']}\n\n| Task | Spec section | Commits |\n|---|---|---|\n"
+        body += f"\n## {m['id']}: {m['title']}\n\n| Task | Spec section | PR | Commits |\n|---|---|---|---|\n"
         for t in json.loads(tasks_path.read_text()) if tasks_path.exists() else []:
             mine = [h for h, s in log if s.startswith(f"{m['id']} {t['id']}:")]
             used.update(mine)
-            body += f"| {t['id']} {t['title'][:70]} | [{t['section']}]({url}#{anchor(t['section'])}) | {' '.join(mine) or '-'} |\n"
+            pr = saved.get(task_key(m["id"], t["id"]), {}).get("pr", "-")
+            body += (f"| {t['id']} {t['title'][:70]} | [{t['section']}]({url}#{anchor(t['section'])}) | {pr} "
+                     f"| {' '.join(mine) or '-'} |\n")
         if short:
             body += f"\n[Decisions]({url}#decisions)\n"
         elif spec_path.exists():
@@ -833,11 +1385,12 @@ def pr_body(run_dir, wt, repo_url, base_branch, short=False):
     return body
 
 
-def push(run_dir, wt):
-    proc = subprocess.run(["git", "push", "-q", "-u", "origin", f"af/{run_dir.name}"], cwd=wt, capture_output=True, text=True)
+def push(run_dir, cwd, branch, quiet=False):
+    proc = git_proc(cwd, "push", "-q", "-u", "origin", branch)
     if proc.returncode:
         escalate(run_dir, "git push was rejected.", report=proc.stderr, stop=True)
-    print(f"pushed af/{run_dir.name}")
+    if not quiet:
+        print(f"pushed {branch}")
 
 
 def write_body(run_dir, wt, config):
@@ -849,7 +1402,7 @@ def write_body(run_dir, wt, config):
 
 def open_pr(run_dir, wt, config):
     """Push and open the PR once. Reuses a saved or existing PR."""
-    push(run_dir, wt)
+    push(run_dir, wt, f"af/{run_dir.name}")
     pr = load_state(run_dir).get("pr_url")
     if not pr:
         code, out, _ = gh(wt, "pr", "list", "--head", f"af/{run_dir.name}", "--json", "url", "-q", ".[0].url")
@@ -884,7 +1437,7 @@ def ci_report(wt, failing):
 def wait_ci(wt, pr, name, timeout=900, interval=30, sleep=None, now=None):
     """Poll until every check called `name` on the PR head is exactly pass.
     Returns ("pass" | "fail" | "stuck", report)."""
-    sleep, now = sleep or time.sleep, now or time.monotonic
+    sleep, now = sleep or pause, now or time.monotonic
     start, seen, last_err = now(), set(), ""
     while now() - start < timeout:
         head = git(wt, "rev-parse", "HEAD")
@@ -905,6 +1458,7 @@ def wait_ci(wt, pr, name, timeout=900, interval=30, sleep=None, now=None):
                 print(f"  ci {name}: pass")
                 return "pass", ""
         sleep(interval)
+        checkpoint()
     return "stuck", f"no '{name}' pass within {timeout // 60} minutes. checks seen: {sorted(seen) or 'none'}. {last_err}"
 
 
@@ -967,7 +1521,7 @@ def milestone_loop(steps, run_dir, target, wt, config, resumed=False):
         here = resumed and state.get("milestone") == m["id"]
         for step in group:
             if step["check"] == "code":
-                code_milestone(step, m, run_dir, wt, config, resumed=here and state.get("phase") == "code")
+                code_milestone(step, m, run_dir, wt, config)
             elif m["id"] not in load_state(run_dir).get("specs", {}):
                 save_state(run_dir, phase="spec", milestone=m["id"])
                 if spec_milestone(step, m, run_dir, wt or target, resumed=here) == "aborted":
@@ -989,10 +1543,13 @@ def lock(run_dir):
     path.write_text(str(os.getpid()))
 
 
-def stopped_run(run_dir, how):
+def stopped_run(run_dir, how, resets=None):
+    if resets:
+        print(f"usage limit hit. it resets {resets}.")
     if how == "interrupted":
         save_state(run_dir, stopped="interrupted")
-        print(f"\ninterrupted. continue with: agentflow resume {run_dir.name}")
+        # The newline moves past a typed ^C; a usage limit has none.
+        print(("" if resets else "\n") + f"interrupted. continue with: agentflow resume {run_dir.name}")
     else:
         print(f"stopped. fix the cause, then: agentflow resume {run_dir.name}")
     print(f"run cost so far: ${total_cost(run_dir):.2f}")
@@ -1005,6 +1562,7 @@ def run(idea, target):
         sys.exit("no .agentflow/ here: run `agentflow init` first")
     steps = load_pipeline(af / "pipeline.toml")
     config = read_config(target)
+    reset_stop()
     coding = any(s["check"] == "code" for s in steps)
     run_dir = new_run_dir(af, idea)
     if coding:
@@ -1021,6 +1579,9 @@ def run(idea, target):
         return run_dir, plan_and_code(steps, run_dir, target, config, coding)
     except (KeyboardInterrupt, EOFError):
         stopped_run(run_dir, "interrupted")
+        raise SystemExit(130)
+    except UsageLimit as e:
+        stopped_run(run_dir, "interrupted", e.resets)
         raise SystemExit(130)
     except Stop:
         stopped_run(run_dir, "escalated")
@@ -1089,8 +1650,12 @@ def resume(name, target):
         lock(run_dir)
     except RuntimeError as e:
         sys.exit(f"error: {e}")
+    reset_stop()
     if state.get("stopped") == "escalated":
         save_state(run_dir, retries=0)
+        for key, task in state.get("tasks", {}).items():
+            if task.get("status") != "merged":
+                save_task(run_dir, key, retries=0, conflicts=0, critic_rounds=0)
     save_state(run_dir, stopped=None, status=state["status"] if status != "escalated" else "coding")
     steps = load_pipeline(target / ".agentflow" / "pipeline.toml")
     config = read_config(target)
@@ -1105,6 +1670,9 @@ def resume(name, target):
         return run_dir, "done"
     except (KeyboardInterrupt, EOFError):
         stopped_run(run_dir, "interrupted")
+        raise SystemExit(130)
+    except UsageLimit as e:
+        stopped_run(run_dir, "interrupted", e.resets)
         raise SystemExit(130)
     except Stop:
         stopped_run(run_dir, "escalated")
@@ -1135,6 +1703,8 @@ def main(argv=None):
             result = call(args.role, sys.stdin.read(), run_dir, args.schema)
         except AgentError as e:
             sys.exit(f"error: {e}")
+        except UsageLimit as e:
+            sys.exit(f"error: usage limit hit. it resets {e.resets}.")
         print(json.dumps(result, indent=2) if isinstance(result, dict) else result)
     else:
         try:
