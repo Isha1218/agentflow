@@ -211,6 +211,7 @@ SPEC_HEADINGS = ["Behavior", "Interfaces", "Edge cases", "Test plan", "Out of sc
 CHECKS = {
     "overview": {"json": "Milestones", "headings": ["Goals", "Architecture", "Milestones"], "max_words": 500},
     "spec": {"json": "Tasks", "headings": SPEC_HEADINGS, "max_words": 800},
+    "notes": {"json": None, "headings": [], "max_words": 600},
 }
 
 
@@ -536,6 +537,8 @@ def write_and_check(job, run_dir, text):
     if kind not in CHECKS:
         return []
     rules = CHECKS[kind]
+    if kind == "notes":
+        return writing_issues(text, rules["max_words"])
     found = [issue(f"## {h}", f"missing required heading '## {h}'", f"add a '## {h}' section")
              for h in rules["headings"] if h not in headings(text)]
     data, err = extract_json(text, rules["json"])
