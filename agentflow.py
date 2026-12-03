@@ -513,6 +513,12 @@ def decisions_text(cwd):
     return text if has_text else ""
 
 
+def lessons_section(cwd):
+    """The decisions.md prompt section, or "" when there are no lessons."""
+    lessons = decisions_text(cwd)
+    return section("Lessons from earlier runs (decisions.md)", lessons) if lessons else ""
+
+
 def context(job, run_dir, cwd):
     """What both the author and the critic see."""
     names = [fill(n, job) for n in job["step"]["inputs"]]
@@ -520,10 +526,7 @@ def context(job, run_dir, cwd):
     text += earlier_specs(job, run_dir)
     if job["milestone"]:
         text += section("Milestone", json.dumps(job["milestone"]))
-    lessons = decisions_text(cwd)
-    if lessons:
-        text += section("Lessons from earlier runs (decisions.md)", lessons)
-    return text + repo_facts(cwd)
+    return text + lessons_section(cwd) + repo_facts(cwd)
 
 
 def writing_rules():
@@ -1487,7 +1490,8 @@ def finish(run_dir, wt, config, resumed=False):
     """Copy specs, open the PR, then wait for CI, fixing failures within one shared budget."""
     state = load_state(run_dir)
     last = json.loads((run_dir / "milestones.json").read_text())[-1]["id"]
-    full = section("You are fixing CI for this run", f"Specs are in docs/specs/{run_dir.name}/.")
+    full = section("You are fixing CI for this run", f"Specs are in docs/specs/{run_dir.name}/.") + \
+        lessons_section(wt)
     if not (resumed and state.get("phase") == "ci"):
         save_state(run_dir, status="coded", phase="pr")
         commit_leftovers(wt, f"{run_dir.name}: uncommitted changes")
