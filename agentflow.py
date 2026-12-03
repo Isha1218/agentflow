@@ -56,6 +56,14 @@ def usage_limit(text):
     return (when.group(1).strip() if when else "") or unknown
 
 
+def check_usage_limit(*texts):
+    """Raise UsageLimit if any of a failed call's texts is a usage-limit message."""
+    for text in texts:
+        resets = usage_limit(text)
+        if resets:
+            raise UsageLimit(resets)
+
+
 def load_pipeline(path):
     with open(path, "rb") as f:
         steps = tomllib.load(f).get("step", [])
@@ -144,6 +152,7 @@ def call(role, prompt, run_dir, schema=None, cwd=None, session=None, model=None)
     try:
         out = json.loads(proc.stdout)
     except json.JSONDecodeError:
+        check_usage_limit(proc.stdout, proc.stderr)
         raise AgentError(f"af-{role}: no JSON output (exit {proc.returncode}): {proc.stderr.strip()[:500]}")
 
     run_dir = Path(run_dir)
@@ -163,6 +172,7 @@ def call(role, prompt, run_dir, schema=None, cwd=None, session=None, model=None)
         session["id"] = out["session_id"]
 
     if out.get("is_error") or out.get("subtype") != "success":
+        check_usage_limit(str(out.get("result", "")), proc.stdout, proc.stderr)
         raise AgentError(f"af-{role}: {out.get('subtype')}: {str(out.get('result'))[:500]}", out.get("subtype"))
     if schema:
         if out.get("structured_output") is None:
