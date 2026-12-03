@@ -204,6 +204,8 @@ VERDICT_SCHEMA = HOME / "schemas" / "verdict.json"
 WRITING_RULES = HOME / "docs" / "writing.md"
 MAX_SENTENCE = 30
 MAX_SECTION = 150
+LESSONS_WORDS = 300
+LESSONS_SECTION_CHARS = 20_000
 
 SPEC_HEADINGS = ["Behavior", "Interfaces", "Edge cases", "Test plan", "Out of scope",
                  "Decisions", "Overview changes", "Tasks"]
@@ -1548,6 +1550,47 @@ def finish(run_dir, wt, config, resumed=False):
         open_pr(run_dir, wt, config)
     save_state(run_dir, status="done", phase=None)
     print(f"done. PR {pr} is green. You merge.")
+
+
+# ---------- Phase 3: lessons ----------
+
+def lessons_prompt(run_dir, wt):
+    """What af-lessons sees: the current file and what this run taught. Empty sources are left out."""
+    def part(title, text):
+        return section(title, text.strip()[-LESSONS_SECTION_CHARS:]) if text.strip() else ""
+
+    current = Path(wt) / ".agentflow" / "decisions.md"
+    text = current.read_text() if current.exists() else ""
+    prompt = part("Current decisions.md", text if text.strip() else "(none yet)")
+
+    escalations = run_dir / "escalations.md"
+    if escalations.exists():
+        prompt += part("escalations.md", escalations.read_text())
+
+    said_no = ""
+    for path in sorted((run_dir / "verdicts").glob("*.json")):
+        raw = path.read_text()
+        verdict = json.loads(raw)
+        if verdict["verdict"] != "pass" and verdict["blocking"]:
+            said_no += f"## {path.name}\n\n{raw.strip()}\n\n"
+    prompt += part("Verdicts where a critic said no", said_no)
+
+    decided = ""
+    for path in sorted((run_dir / "specs").glob("*.md")):
+        lines = [l for l in path.read_text().splitlines() if l.startswith("- (coder) ")]
+        if lines:
+            decided += f"## {path.stem}\n\n" + "\n".join(lines) + "\n\n"
+    prompt += part("Coder decisions", decided)
+
+    return prompt + writing_rules() + f"Return the full new decisions.md. At most {LESSONS_WORDS} words of prose.\n"
+
+
+def lessons_issues(text):
+    """Script-check issues for a new decisions.md. An empty one would lose every lesson."""
+    found = writing_issues(text, LESSONS_WORDS)
+    if not text.strip():
+        found.append(issue("whole document", "the reply is empty", "return the full decisions.md"))
+    return found
 
 
 # ---------- Run and resume ----------

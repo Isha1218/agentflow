@@ -43,7 +43,8 @@ class Agents:
     """Scripted agents. Coder entries are callables run in the coder's cwd.
     coder_by_task maps a task key to its own list; other coder calls pop `coder` in order.
     pr_critic entries are verdicts, exceptions or callables of cwd that return one; when empty it passes.
-    researcher, architect and plan_critic entries are popped in order; when empty they give notes or pass."""
+    researcher, architect and plan_critic entries are popped in order; when empty they give notes or pass.
+    lessons entries are replies or exceptions, popped in order; when empty it gives one short lesson."""
 
     def __init__(self):
         self.calls = []
@@ -53,6 +54,7 @@ class Agents:
         self.plan_critic = []
         self.researcher = []
         self.architect = []
+        self.lessons = []
         self.ids = {"m1": ["m1"], "m2": ["m2"]}
 
     def __call__(self, role, prompt, run_dir, schema=None, cwd=None, session=None, model=None):
@@ -62,6 +64,11 @@ class Agents:
             return self.researcher.pop(0) if self.researcher else "Prior art: https://example.com/prior\n"
         if role == "architect":
             return self.architect.pop(0) if self.architect else "Design: keep it in one file.\n"
+        if role == "lessons":
+            reply = self.lessons.pop(0) if self.lessons else "- Keep tests fast.\n"
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
         if role == "planner":
             return overview()
         if role == "plan-critic":
