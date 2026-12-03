@@ -416,3 +416,35 @@ def test_a_humans_unfinished_merge_is_kept(repo, agents, monkeypatch):
     sh(twt, "git", "add", "-A")  # resolved but not committed
     assert resume(repo, run_dir) == "done"
     assert (Path(st["worktree"]) / "same.txt").read_text() == "human\n"
+
+
+# ----- reports -----
+
+def test_pr_body_links_task_prs_and_leaves_out_merge_commits(repo, tmp_path):
+    run_dir = tmp_path / "r1"
+    (run_dir / "specs").mkdir(parents=True)
+    (run_dir / "milestones.json").write_text(json.dumps([{"id": "m1", "title": "first"}]))
+    (run_dir / "specs" / "m1.tasks.json").write_text(json.dumps([task("t1"), task("t2")]))
+    agentflow.save_task(run_dir, "m1-t1", pr="https://github.com/me/proj/pull/2")
+    sh(repo, "git", "checkout", "-q", "-b", "af/r1")
+    sh(repo, "git", "checkout", "-q", "-b", "side")
+    commit_file("a.txt", "m1 t1: a")(repo)
+    sh(repo, "git", "checkout", "-q", "af/r1")
+    sh(repo, "git", "merge", "-q", "--no-ff", "-m", "Merge pull request #2 from side", "side")
+    body = agentflow.pr_body(run_dir, repo, "https://github.com/me/proj", "main")
+    assert "| Task | Spec section | PR | Commits |" in body
+    rows = {l.split()[1]: l for l in body.splitlines() if l.startswith(("| t1", "| t2"))}
+    assert "https://github.com/me/proj/pull/2" in rows["t1"]
+    assert sh(repo, "git", "log", "--format=%h", "side", "-1") in rows["t1"]
+    assert rows["t2"].endswith("| - | - |")
+    assert "Merge pull request" not in body
+
+
+def test_run_reports_task_prs(repo, agents, monkeypatch):
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b")]
+    run_dir, _ = run(repo, monkeypatch)
+    _, st = state_of(repo)
+    body = (run_dir / "pr_body.md").read_text()
+    assert all(t["pr"] in body for t in st["tasks"].values())
+    report = (run_dir / "code" / "m1.md").read_text()
+    assert f"| t1 make m1 | {st['tasks']['m1-t1']['pr']} | 1 |" in report

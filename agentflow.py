@@ -1093,7 +1093,10 @@ def code_milestone(step, m, run_dir, wt, config):
         run_task(step, m, task, run_dir, wt, config)
     out = run_dir / step["output"].format(id=mid)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(f"# {mid}\n\n{len(tasks)} tasks merged\n")
+    saved = load_state(run_dir).get("tasks", {})
+    rows = "".join(f"| {t['id']} {t['title'][:70]} | {saved[task_key(mid, t['id'])]['pr']} "
+                   f"| {saved[task_key(mid, t['id'])]['commits']} |\n" for t in tasks)
+    out.write_text(f"# {mid}\n\n| Task | PR | Commits |\n|---|---|---|\n{rows}")
     save_state(run_dir, milestones={mid: "coded"}, phase=None, milestone=None)
 
 
@@ -1123,18 +1126,22 @@ def copy_specs(run_dir, wt):
 
 def pr_body(run_dir, wt, repo_url, base_branch, short=False):
     name, branch = run_dir.name, f"af/{run_dir.name}"
-    log = [l.split(" ", 1) for l in git(wt, "log", "--format=%h %s", f"{base_branch}..HEAD").splitlines() if l]
+    log = git(wt, "log", "--no-merges", "--format=%h %s", f"{base_branch}..HEAD")
+    log = [l.split(" ", 1) for l in log.splitlines() if l]
+    saved = load_state(run_dir).get("tasks", {})
     used = set()
     body = f"Made by agentflow. Specs: [docs/specs/{name}/]({repo_url}/tree/{branch}/docs/specs/{name})\n"
     for m in json.loads((run_dir / "milestones.json").read_text()):
         spec_path = run_dir / "specs" / f"{m['id']}.md"
         tasks_path = run_dir / "specs" / f"{m['id']}.tasks.json"
         url = f"{repo_url}/blob/{branch}/docs/specs/{name}/{m['id']}.md"
-        body += f"\n## {m['id']}: {m['title']}\n\n| Task | Spec section | Commits |\n|---|---|---|\n"
+        body += f"\n## {m['id']}: {m['title']}\n\n| Task | Spec section | PR | Commits |\n|---|---|---|---|\n"
         for t in json.loads(tasks_path.read_text()) if tasks_path.exists() else []:
             mine = [h for h, s in log if s.startswith(f"{m['id']} {t['id']}:")]
             used.update(mine)
-            body += f"| {t['id']} {t['title'][:70]} | [{t['section']}]({url}#{anchor(t['section'])}) | {' '.join(mine) or '-'} |\n"
+            pr = saved.get(task_key(m["id"], t["id"]), {}).get("pr", "-")
+            body += (f"| {t['id']} {t['title'][:70]} | [{t['section']}]({url}#{anchor(t['section'])}) | {pr} "
+                     f"| {' '.join(mine) or '-'} |\n")
         if short:
             body += f"\n[Decisions]({url}#decisions)\n"
         elif spec_path.exists():
