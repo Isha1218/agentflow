@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parent.parent
         "docs/design.md", 1200,
         ["--deep", "research.md", "architecture.md", "decisions.md", "escalations.md", "af-lessons", "lessons.md"],
         id="docs/design.md",
-        marks=pytest.mark.xfail(strict=True, reason="m4 t2 updates this doc"),
     ),
     pytest.param(
         "project.md", 400,
