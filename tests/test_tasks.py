@@ -182,6 +182,24 @@ def test_final_pr_ci_fixes_use_their_own_session(repo, agents, monkeypatch):
     assert "You are fixing CI for this run" not in second["prompt"]
 
 
+@pytest.mark.parametrize("lessons", ["- pin the CI python\n", None], ids=["lessons", "none"])
+def test_final_pr_ci_fix_prompt_has_decisions(repo, agents, monkeypatch, lessons):
+    if lessons:  # tracked, so the run worktree has it
+        (repo / ".agentflow" / "decisions.md").write_text(lessons)
+        sh(repo, "git", "add", "-f", ".agentflow/decisions.md")
+        sh(repo, "git", "commit", "-q", "-m", "lessons")
+        sh(repo, "git", "push", "-q", "origin", "main")
+    (repo.parent / "checks.json").write_text('["pass", "pass", "fail", "pass"]')  # the final PR fails once
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b"),
+                    commit_file("ci.txt", "ci fix")]
+    answers(monkeypatch, "approve")
+    assert agentflow.run("make two files", repo)[1] == "done"
+    fix = [c for c in agents.calls if c["role"] == "coder"][-1]["prompt"]
+    assert "You are fixing CI for this run" in fix
+    section = "# Lessons from earlier runs (decisions.md)\n\n- pin the CI python\n"
+    assert (section in fix) if lessons else ("decisions.md" not in fix)
+
+
 # ----- code critic: inputs -----
 
 def task_branch_repo(proj, tmp_path):
