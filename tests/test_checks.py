@@ -101,3 +101,24 @@ def test_overview_changes(body, expected):
 
 def test_missing_overview_changes_counts_as_change():
     assert af.overview_changes("## Behavior\nx\n")
+
+
+# ----- notes files -----
+
+def notes_job():
+    return {"step": {"check": "notes"}, "out": "research.md", "milestone": None}
+
+
+@pytest.mark.parametrize("text, where", [
+    (" ".join(["word"] * 31) + ".", "sentence"),
+    ("Short one here.\n" * 201, "whole document"),  # 603 words; the limit is 600
+])
+def test_notes_writing_issues(tmp_path, text, where):
+    assert [i["where"] for i in af.write_and_check(notes_job(), tmp_path, text)] == [where]
+
+
+def test_clean_notes_pass_and_write_only_the_notes(tmp_path):
+    text = "Short one here.\n" * 200  # 600 words, no headings, no JSON
+    assert af.write_and_check(notes_job(), tmp_path, text) == []
+    assert [p.name for p in tmp_path.iterdir()] == ["research.md"]
+    assert (tmp_path / "research.md").read_text() == text
