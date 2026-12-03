@@ -14,6 +14,10 @@ import threading
 import time
 import tomllib
 import uuid
+
+# Coders and checks run in the worktree, and leftover files get committed.
+# Without this, Python caches (__pycache__/*.pyc) end up in the PR.
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 

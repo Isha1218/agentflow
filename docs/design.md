@@ -161,6 +161,7 @@ Adding an agent means a new file in `agents/` and a line in `pipeline.toml`. No 
 - Every call is logged in `cost.jsonl` with its model and estimated cost.
 - Planning a small idea costs about $0.40: overview plus two milestone specs (M2 real run).
 - Each milestone spec adds about $0.15.
+- Coding: a 2-milestone todo CLI cost $0.98 (M3). A 3-task milestone with parallel coders and the code critic cost $0.88 (M4).
 - There is no spending cap. Retry limits stop runaway runs.
 
 ## What we learned about Claude Code (M0)

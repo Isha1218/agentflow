@@ -217,3 +217,10 @@ def test_pr_body_falls_back_to_links_when_too_long(repo, agents, monkeypatch):
     run_dir, _ = run(repo, monkeypatch)
     body = (run_dir / "pr_body.md").read_text()
     assert len(body) < 60000 and "#decisions" in body
+
+
+def test_checks_leave_no_python_caches_to_commit(tmp_path):
+    (tmp_path / "mod.py").write_text("X = 1\n")
+    (tmp_path / "test_mod.py").write_text("import mod\n\ndef test_x():\n    assert mod.X == 1\n")
+    ok, _ = agentflow.run_checks(tmp_path, {"test_cmd": "python3 -m pytest -q -p no:cacheprovider", "lint_cmd": ""})
+    assert ok and not list(tmp_path.rglob("*.pyc"))
