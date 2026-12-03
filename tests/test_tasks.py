@@ -631,6 +631,68 @@ def test_critic_runs_without_ci(repo, agents, monkeypatch):
     assert status == "done" and "pr-critic" in agents.roles() and t["critic_sha"] == t["passed_sha"]
 
 
+def test_merge_task_needs_ci_and_critic_on_the_same_sha(repo, tmp_path):
+    agentflow.save_task(tmp_path, "m1-t1", pr="https://github.com/me/proj/pull/1", passed_sha="aaa",
+                        critic_sha="bbb")
+    with pytest.raises(agentflow.Stop):
+        agentflow.merge_task(tmp_path, repo, "m1-t1")
+    assert "Task m1-t1: CI and critic passed different commits" in (tmp_path / "escalation.md").read_text()
+    assert not merges(repo)
+
+
+@pytest.mark.parametrize("stop, code", [(KeyboardInterrupt(), 130), (agentflow.UsageLimit("3pm"), 130)],
+                         ids=["ctrl-c", "usage limit"])
+def test_stop_during_the_review_resumes_and_merges_once(repo, agents, monkeypatch, tmp_path, stop, code):
+    counted(repo, tmp_path)
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    agents.pr_critic = [stop]
+    run_dir, st = stop_run(repo, monkeypatch, code)
+    assert st["tasks"]["m1-t1"]["status"] == "review" and "critic_sha" not in st["tasks"]["m1-t1"]
+    n, before = len(agents.calls), progress(repo, tmp_path)
+    assert resume(repo, run_dir) == "done"
+    assert agents.roles()[n:] == ["pr-critic"]
+    after = progress(repo, tmp_path)
+    assert after[0] == before[0] + 1 and after[1] > before[1]  # checks and CI ran again
+    assert merges(repo) == [state_of(repo)[1]["tasks"]["m1-t1"]["pr"]]
+
+
+def test_interrupted_critic_fix_keeps_its_try(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), lambda cwd: KeyboardInterrupt()]
+    agents.pr_critic = [blocked("a.txt")]
+    run_dir, st = stop_run(repo, monkeypatch)
+    assert "critic_rounds" not in st["tasks"]["m1-t1"]
+    agents.coder = [commit_file("half.txt", "m1 t1: half"), commit_file("fix.txt", "m1 t1: critic fix")]
+    agents.pr_critic = [blocked("a.txt")]  # the second no in time, but still the first counted one
+    assert resume(repo, run_dir) == "done"
+    assert state_of(repo)[1]["tasks"]["m1-t1"]["critic_rounds"] == 1
+    assert "The code critic said no" in coder_calls(agents)[-1]["prompt"]
+
+
+def test_resume_after_a_critic_escalation_resets_the_rounds(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 t1: b")]
+    agents.pr_critic = [blocked("a.txt"), blocked("b.txt")]
+    run_dir, st = stop_run(repo, monkeypatch, 1)
+    assert st["tasks"]["m1-t1"]["critic_rounds"] == 1
+    agents.coder = [commit_file("c.txt", "m1 t1: c")]
+    agents.pr_critic = [blocked("c.txt")]  # gets a fix again, then passes
+    assert resume(repo, run_dir) == "done"
+    assert verdicts(run_dir) == [f"m1-t1-r{n}.json" for n in range(1, 5)]
+    assert len(merges(repo)) == 1 and (Path(st["worktree"]) / "c.txt").exists()
+
+
+def test_resume_does_not_review_a_passed_head_again(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    interrupt_once(monkeypatch, "sync_task")
+    run_dir, st = stop_run(repo, monkeypatch)
+    n = len(agents.calls)
+    assert resume(repo, run_dir) == "done"
+    assert agents.calls[n:] == [] and verdicts(run_dir) == ["m1-t1-r1.json"]
+
+
 # ----- reports -----
 
 def test_pr_body_links_task_prs_and_leaves_out_merge_commits(repo, tmp_path):

@@ -1109,8 +1109,11 @@ def cleanup_task(run_dir, wt, key):
 
 
 def merge_task(run_dir, wt, key):
-    """Merge the task PR, only if its head is still the SHA that passed."""
+    """Merge the task PR, only if CI and the critic passed the same SHA and its head is still that SHA."""
     task = load_task(run_dir, key)
+    if task.get("passed_sha") != task.get("critic_sha"):
+        escalate(run_dir, f"Task {key}: CI and critic passed different commits",
+                 report=f"ci: {task.get('passed_sha')}\ncritic: {task.get('critic_sha')}", stop=True)
     git(wt, "fetch", "-q", "origin", f"af/{run_dir.name}")
     commits = git(wt, "rev-list", "--count", "--no-merges", f"origin/af/{run_dir.name}..{task['passed_sha']}")
     save_task(run_dir, key, status="merging", commits=int(commits))
@@ -1489,7 +1492,7 @@ def resume(name, target):
         save_state(run_dir, retries=0)
         for key, task in state.get("tasks", {}).items():
             if task.get("status") != "merged":
-                save_task(run_dir, key, retries=0, conflicts=0)
+                save_task(run_dir, key, retries=0, conflicts=0, critic_rounds=0)
     save_state(run_dir, stopped=None, status=state["status"] if status != "escalated" else "coding")
     steps = load_pipeline(target / ".agentflow" / "pipeline.toml")
     config = read_config(target)
