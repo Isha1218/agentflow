@@ -296,3 +296,123 @@ def test_second_conflict_escalates_without_calling_the_coder(repo, agents, monke
     run_dir, _ = state_of(repo)
     assert "again" in (run_dir / "escalation.md").read_text()
     assert len([c for c in agents.calls if c["role"] == "coder"]) == 2
+
+
+# ----- resume -----
+
+def stop_run(proj, monkeypatch, code=130):
+    answers(monkeypatch, "approve")
+    with pytest.raises(SystemExit) as e:
+        agentflow.run("make two files", proj)
+    assert e.value.code == code
+    return state_of(proj)
+
+
+def interrupt_once(monkeypatch, name, when=lambda *a: True):
+    """The first matching call of agentflow.<name> is a Ctrl-C."""
+    real, done = getattr(agentflow, name), []
+
+    def fake(*a, **k):
+        if not done and when(*a):
+            done.append(1)
+            raise KeyboardInterrupt
+        return real(*a, **k)
+    monkeypatch.setattr(agentflow, name, fake)
+
+
+def merges(proj):
+    return [a[2] for a in gh_log(proj) if a[:2] == ["pr", "merge"]]
+
+
+def resume(proj, run_dir):
+    return agentflow.resume(run_dir.name, proj)[1]
+
+
+@pytest.mark.parametrize("stage, status, name, when", [
+    ("coding", "coding", "run_checks", lambda cwd, config: cwd.name.endswith("m2-t1")),
+    ("ci", "ci", "wait_ci", lambda cwd, *a: cwd.name.endswith("m2-t1")),
+    ("before the merge", "merging", "gh", lambda cwd, *a: a[:2] == ("pr", "merge") and a[2].endswith("/2")),
+    ("after the merge", "merging", "cleanup_task", lambda run_dir, wt, key: key == "m2-t1"),
+])
+def test_interrupted_task_resumes_without_a_second_merge(repo, agents, monkeypatch, stage, status, name, when):
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b")]
+    interrupt_once(monkeypatch, name, when)
+    run_dir, st = stop_run(repo, monkeypatch)
+    assert st["tasks"]["m1-t1"]["status"] == "merged" and st["tasks"]["m2-t1"]["status"] == status
+    n = len(agents.calls)
+    assert resume(repo, run_dir) == "done"
+    assert agents.calls[n:] == []  # nothing left for any agent
+    _, st = state_of(repo)
+    assert st["tasks"]["m2-t1"]["status"] == "merged"
+    assert merges(repo) == [st["tasks"]["m1-t1"]["pr"], st["tasks"]["m2-t1"]["pr"]]  # each exactly once
+    wt = Path(st["worktree"])
+    assert (wt / "b.txt").exists() and sorted(p.name for p in wt.parent.iterdir()) == [run_dir.name]
+
+
+def limit(cwd):
+    return agentflow.UsageLimit("3pm")
+
+
+def test_usage_limit_in_a_task_coder_resumes_the_same_session(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [limit]
+    run_dir, st = stop_run(repo, monkeypatch)
+    session = st["tasks"]["m1-t1"]["session"]
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    assert resume(repo, run_dir) == "done"
+    assert agents.calls[-1]["session"]["id"] == session
+
+
+@pytest.mark.parametrize("keep_branch", [True, False])
+def test_missing_task_worktree_is_added_again(repo, agents, monkeypatch, keep_branch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    interrupt_once(monkeypatch, "push")
+    run_dir, st = stop_run(repo, monkeypatch)
+    wt = Path(st["worktree"])
+    sh(wt, "git", "worktree", "remove", "--force", str(agentflow.task_worktree(wt, run_dir, "m1-t1")))
+    if not keep_branch:
+        sh(wt, "git", "branch", "-D", agentflow.task_branch(run_dir, "m1-t1"))
+    agents.coder = [] if keep_branch else [commit_file("again.txt", "m1 t1: again")]
+    assert resume(repo, run_dir) == "done"
+    assert (wt / ("a.txt" if keep_branch else "again.txt")).exists()
+    if not keep_branch:
+        assert agents.calls[-1]["session"].get("new")
+
+
+def test_resume_after_a_conflict_escalation_resets_the_count(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [conflicting(), lambda cwd: "gave up\n## Decisions\nNone\n"]
+    run_dir, st = stop_run(repo, monkeypatch, 1)
+    assert st["tasks"]["m1-t1"]["conflicts"] == 1
+    agents.coder = [resolve("both\n")]
+    assert resume(repo, run_dir) == "done"
+    assert (Path(st["worktree"]) / "same.txt").read_text() == "both\n"
+
+
+def test_usage_limit_during_a_conflict_fix_aborts_and_tries_again(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [conflicting(), limit]
+    run_dir, st = stop_run(repo, monkeypatch)
+    assert st["tasks"]["m1-t1"]["conflicts"] == 0
+    agents.coder = [resolve("both\n")]
+    assert resume(repo, run_dir) == "done"
+    _, st = state_of(repo)
+    assert st["tasks"]["m1-t1"]["retries"] == 0
+    assert "<<<<<<<" not in sh(Path(st["worktree"]), "git", "log", "-p", "--all", "--", "same.txt")
+
+
+def test_a_humans_unfinished_merge_is_kept(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [conflicting(), lambda cwd: "gave up\n## Decisions\nNone\n"]
+    run_dir, st = stop_run(repo, monkeypatch, 1)
+    twt = agentflow.task_worktree(Path(st["worktree"]), run_dir, "m1-t1")
+    assert agentflow.git(twt, "merge", f"origin/af/{run_dir.name}", check=False) is not None
+    with pytest.raises(SystemExit) as e:
+        resume(repo, run_dir)
+    assert e.value.code == 1 and agentflow.merging(twt)
+    assert "finish the merge" in (run_dir / "escalation.md").read_text()
+    (twt / "same.txt").write_text("human\n")
+    sh(twt, "git", "add", "-A")  # resolved but not committed
+    assert resume(repo, run_dir) == "done"
+    assert (Path(st["worktree"]) / "same.txt").read_text() == "human\n"

@@ -848,16 +848,24 @@ def task_prompt(job, task, run_dir, cwd, config):
 
 
 def start_task(run_dir, wt, key):
-    """Return the task's worktree, creating it from af/<run> for a task with no state."""
+    """Return the task's worktree: a new one from af/<run>, or the saved one, re-added if missing."""
     branch, twt = task_branch(run_dir, key), task_worktree(wt, run_dir, key)
-    if not load_task(run_dir, key):
-        for name, taken in ((branch, git(wt, "branch", "--list", branch)), (twt, twt.exists())):
+    saved = load_task(run_dir, key)
+    if saved and twt.exists():
+        return twt
+    git(wt, "worktree", "prune")
+    has_branch = bool(git(wt, "branch", "--list", branch))
+    if not saved:
+        for name, taken in ((branch, has_branch), (twt, twt.exists())):
             if taken:
                 escalate(run_dir, f"{name} exists", stop=True)
-        # State first: an interrupt before the worktree exists is recovered on resume.
-        save_task(run_dir, key, status="coding", base=git(wt, "rev-parse", "HEAD"), session=None,
-                  finished=False, retries=0, conflicts=0)
-        git(wt, "worktree", "add", "-q", "-b", branch, str(twt), f"af/{run_dir.name}")
+    if saved and has_branch:
+        git(wt, "worktree", "add", "-q", str(twt), branch)
+        return twt
+    # State first: an interrupt before the worktree exists lands here again.
+    save_task(run_dir, key, status="coding", base=git(wt, "rev-parse", "HEAD"), session=None, finished=False,
+              retries=saved.get("retries", 0), conflicts=saved.get("conflicts", 0))
+    git(wt, "worktree", "add", "-q", "-b", branch, str(twt), f"af/{run_dir.name}")
     return twt
 
 
@@ -1043,13 +1051,21 @@ def merge_task(run_dir, wt, key):
     cleanup_task(run_dir, wt, key)
 
 
+def pr_merged(wt, pr):
+    return gh(wt, "pr", "view", pr, "--json", "state", "-q", ".state")[1] == "MERGED"
+
+
 def run_task(step, m, task, run_dir, wt, config):
     """The whole flow of one task, starting from its saved state."""
     mid = m["id"]
     key, label = task_key(mid, task["id"]), f"{mid} {task['id']}"
     job = {"step": step, "out": step["output"].format(id=mid), "milestone": m}
-    resumed = bool(load_task(run_dir, key))
-    print(f"task {key}: coding")
+    saved = load_task(run_dir, key)
+    if saved.get("status") == "merging" and pr_merged(wt, saved["pr"]):
+        cleanup_task(run_dir, wt, key)  # stopped between the merge and the cleanup
+        return
+    resumed = bool(saved)
+    print(f"task {key}: {saved.get('status', 'coding')}")
     twt = start_task(run_dir, wt, key)
     full = task_prompt(job, task, run_dir, twt, config)
     if resumed:
