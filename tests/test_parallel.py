@@ -1,7 +1,7 @@
 """Tasks of a milestone run at once, merge one at a time, and stop together."""
 import _thread
 import json
-import signal as signals  # signal() below is a test helper
+import signal as signals
 import threading
 from pathlib import Path
 
@@ -16,6 +16,14 @@ from test_tasks import (coder_calls, conflicting, merges, one_milestone, resolve
 three = pytest.mark.parametrize("repo", [3], ids=["p3"], indirect=True)
 
 DIAMOND = [task("t1"), task("t2"), task("t3", "t1", "t2")]
+
+
+@pytest.fixture
+def ctrl_c_works():
+    """A background shell starts us with SIGINT ignored, which makes interrupt_main() do nothing."""
+    old = signals.signal(signals.SIGINT, signals.default_int_handler)
+    yield
+    signals.signal(signals.SIGINT, old)
 
 
 def file_for(tid):
@@ -148,14 +156,6 @@ def test_escalation_stops_the_other_tasks_and_resume_finishes(repo, agents, monk
     agents.coder_by_task = {"m1-t1": [], "m1-t2": [], "m1-t3": [file_for("t3")]}  # [] fails on any call
     assert resume(repo, run_dir) == "done"
     all_merged_once(repo)
-
-
-@pytest.fixture
-def ctrl_c_works():
-    """interrupt_main() does nothing if SIGINT is ignored, as it is when pytest runs in the background."""
-    old = signals.signal(signals.SIGINT, signals.default_int_handler)
-    yield
-    signals.signal(signals.SIGINT, old)
 
 
 @three
