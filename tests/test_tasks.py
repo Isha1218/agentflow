@@ -135,6 +135,17 @@ def test_escalate_after_a_stop_writes_nothing(tmp_path, capsys, stop):
     assert list(tmp_path.iterdir()) == [] and capsys.readouterr().out == ""
 
 
+def test_every_escalation_is_added_to_escalations_md(tmp_path, monkeypatch):
+    times = iter([agentflow.datetime.datetime(2026, 12, 3, 14, m, 59) for m in (2, 7)])
+    monkeypatch.setattr(agentflow.datetime, "datetime", type("D", (), {"now": staticmethod(lambda: next(times))}))
+    agentflow.escalate(tmp_path, "first", [{"where": "## Goals", "issue": "vague", "fix": "say more"}])
+    agentflow.escalate(tmp_path, "second", report="trace\n")
+    assert (tmp_path / "escalation.md").read_text() == "# Escalation\n\nsecond\n\n```\ntrace\n```\n"
+    assert (tmp_path / "escalations.md").read_text() == (
+        "## Escalation 2026-12-03 14:02\n\nfirst\n\n- **## Goals**: vague\n  - fix: say more\n\n"
+        "## Escalation 2026-12-03 14:07\n\nsecond\n\n```\ntrace\n```\n\n")
+
+
 def test_wait_ci_stops_at_once(repo):
     sh(repo, "git", "push", "-q", "-u", "origin", "main")
     (repo.parent / "checks.json").write_text('["pending"]')

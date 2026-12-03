@@ -35,7 +35,7 @@ max_parallel = 3
 STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate", "deep"}
 
 # Task threads share the run folder and the git repo.
-STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation.md, cost.jsonl
+STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation(s).md, cost.jsonl
 GIT_LOCK = threading.Lock()     # every git command the script runs
 MERGE_LOCK = threading.RLock()  # one task at a time syncs and merges, or pushes af/<run>
 
@@ -632,7 +632,7 @@ def run_step(job, run_dir, cwd):
 
 
 def escalate(run_dir, what, issues=None, report=None, stop=False):
-    """Write escalation.md and beep. stop=True also marks the run stopped (resumable) and raises Stop.
+    """Write escalation.md, add to escalations.md and beep. stop=True also marks the run stopped (resumable) and raises Stop.
     After another stop it writes nothing and raises Interrupted: the failure may be a side effect."""
     text = f"# Escalation\n\n{what}\n\n"
     for b in issues or []:
@@ -643,6 +643,9 @@ def escalate(run_dir, what, issues=None, report=None, stop=False):
     with STATE_LOCK:
         checkpoint()
         (run_dir / "escalation.md").write_text(text)
+        body = text.removeprefix("# Escalation\n\n").rstrip()
+        with open(run_dir / "escalations.md", "a") as f:
+            f.write(f"## Escalation {datetime.datetime.now():%Y-%m-%d %H:%M}\n\n{body}\n\n")
         if stop:
             save_state(run_dir, status="escalated", stopped="escalated")
             stop_all(error)  # under the same lock, so a second escalation writes nothing
@@ -797,7 +800,24 @@ def make_worktree(target, run_dir, config):
     path.parent.mkdir(parents=True, exist_ok=True)
     git(target, "worktree", "add", "-b", f"af/{run_dir.name}", str(path), config["base_branch"])
     print(f"worktree: {path} (branch af/{run_dir.name})")
+    carry_decisions(target, run_dir, path)
     return path
+
+
+def carry_decisions(target, run_dir, wt):
+    """Move an untracked decisions.md with text from target into a commit on the run branch."""
+    name = ".agentflow/decisions.md"
+    if not decisions_text(target) or not git_proc(target, "ls-files", "--error-unmatch", name).returncode:
+        return
+    original, copy = Path(target) / name, wt / name
+    if copy.exists():
+        print("decisions.md: base branch has its own copy; left yours in place")
+        return
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(original, copy)
+    git(wt, "add", "-f", name)  # -f: the target may ignore it, and task worktrees need it
+    git(wt, "commit", "-q", "-m", f"{run_dir.name}: add {name}")
+    original.unlink()  # only now that the commit holds it
 
 
 def run_checks(cwd, config):
