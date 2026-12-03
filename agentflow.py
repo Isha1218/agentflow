@@ -1076,6 +1076,9 @@ def task_ci(run_dir, wt, twt, config, key, mid, task, full, label):
     while True:
         save_task(run_dir, key, status="ci")
         push_run_branch(run_dir, wt)
+        # GitHub runs no CI on a PR that conflicts with its base, so take in af/<run> before each push.
+        if take_upstream(run_dir, twt, key, mid, full):
+            local_gate(run_dir, twt, config, key, mid, full, label)
         push(run_dir, twt, task_branch(run_dir, key))
         pr = open_task_pr(run_dir, twt, key, mid, task)
         if name:
@@ -1172,11 +1175,17 @@ def settle_merge(run_dir, twt, key):
 
 
 def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
-    """Merge the latest af/<run> into the task. A new commit means the gate runs again.
+    """Merge the latest af/<run> into the task. A new commit means the gate runs again."""
+    save_task(run_dir, key, status="sync")
+    if take_upstream(run_dir, twt, key, mid, full):
+        task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job)
+
+
+def take_upstream(run_dir, twt, key, mid, full):
+    """Merge the latest af/<run> into the task branch. True if that made a new commit.
     A conflict resumes the coder once; after that it aborts the merge and escalates."""
     branch = f"af/{run_dir.name}"
     upstream = f"origin/{branch}"
-    save_task(run_dir, key, status="sync")
     git(twt, "fetch", "-q", "origin", branch)
     before = git(twt, "rev-parse", "HEAD")
     proc = git_proc(twt, "merge", "-q", "--no-edit", upstream)
@@ -1208,9 +1217,10 @@ def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
             finish_merge(twt)
         if unresolved(twt, files) or git_proc(twt, "merge-base", "--is-ancestor", upstream, "HEAD").returncode:
             give_up(f"merge conflict with {branch} is not resolved.")
-    print(f"  synced with {branch}")
-    if git(twt, "rev-parse", "HEAD") != before:
-        task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job)
+    changed = git(twt, "rev-parse", "HEAD") != before
+    if changed:
+        print(f"  synced with {branch}")
+    return changed
 
 
 def ff_run_branch(run_dir, wt):
