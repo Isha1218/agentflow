@@ -1603,6 +1603,37 @@ def lessons_issues(text):
     return found
 
 
+def draft_lessons(run_dir, wt):
+    """Get a decisions.md that passes the checks, kept in <run>/lessons.md. A saved reply is reused."""
+    save_state(run_dir, phase="lessons")
+    path = run_dir / "lessons.md"
+
+    def ask_lessons(prompt):
+        try:
+            reply = call("lessons", prompt, run_dir, cwd=wt)
+        except AgentError as e:
+            escalate(run_dir, "af-lessons failed", report=str(e), stop=True)
+        path.write_text(reply)
+
+    if not path.exists():
+        print("step lessons -> lessons.md")
+        ask_lessons(lessons_prompt(run_dir, wt))
+    save_state(run_dir, lessons="drafted")
+    while True:
+        text = path.read_text()
+        issues = lessons_issues(text)
+        if not issues:
+            return text
+        fixes = load_state(run_dir).get("lessons_fixes", 0)
+        if fixes >= 2:
+            escalate(run_dir, "decisions.md still breaks the writing checks after 2 fixes.", issues, stop=True)
+        print(f"  lessons fix {fixes + 1}/2")
+        ask_lessons(lessons_prompt(run_dir, wt) + section("Your previous output", text) +
+                    section("Blocking issues to fix", json.dumps(issues, indent=2)) +
+                    "Return the full revised file.\n")
+        save_state(run_dir, lessons_fixes=fixes + 1)
+
+
 # ---------- Run and resume ----------
 
 def code_group(steps):

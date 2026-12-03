@@ -95,3 +95,72 @@ def test_fake_lessons_queue(agents):
     agents.lessons = ["- a\n"]
     assert agentflow.call("lessons", "x", None) == "- a\n"
     assert agentflow.call("lessons", "x", None) == "- Keep tests fast.\n"
+
+
+def state(run_dir):
+    return json.loads((run_dir / "state.json").read_text())
+
+
+LONG = bullets(301)
+
+
+def test_draft_calls_once_and_saves_the_reply(tmp_path, agents):
+    run_dir, wt = make_run(tmp_path)
+    assert agentflow.draft_lessons(run_dir, wt) == "- Keep tests fast.\n"
+    assert agents.roles() == ["lessons"]
+    assert agents.calls[0]["cwd"] == wt
+    assert (run_dir / "lessons.md").read_text() == "- Keep tests fast.\n"
+    assert state(run_dir) == {"phase": "lessons", "lessons": "drafted"}
+
+
+def test_draft_reuses_an_existing_reply(tmp_path, agents):
+    run_dir, wt = make_run(tmp_path)
+    (run_dir / "lessons.md").write_text("- saved\n")
+    assert agentflow.draft_lessons(run_dir, wt) == "- saved\n"
+    assert agents.calls == []
+    assert state(run_dir)["lessons"] == "drafted"
+
+
+def test_draft_fixes_a_long_reply(tmp_path, agents):
+    run_dir, wt = make_run(tmp_path)
+    agents.lessons = [LONG, "- short\n"]
+    assert agentflow.draft_lessons(run_dir, wt) == "- short\n"
+    assert agents.roles() == ["lessons", "lessons"]
+    fix = agents.calls[1]["prompt"]
+    assert "# Your previous output" in fix and "301 words of prose" in fix
+    assert (run_dir / "lessons.md").read_text() == "- short\n"
+    assert state(run_dir)["lessons_fixes"] == 1
+
+
+def test_draft_escalates_after_two_fixes(tmp_path, agents):
+    run_dir, wt = make_run(tmp_path)
+    agents.lessons = [LONG, LONG, LONG]
+    with pytest.raises(agentflow.Stop):
+        agentflow.draft_lessons(run_dir, wt)
+    assert agents.roles() == ["lessons"] * 3
+    assert state(run_dir)["lessons_fixes"] == 2
+    assert state(run_dir)["stopped"] == "escalated"
+    block = (run_dir / "escalations.md").read_text()
+    assert "decisions.md still breaks the writing checks after 2 fixes." in block
+    assert "301 words of prose" in block
+
+
+@pytest.mark.parametrize("done,calls", [(1, 1), (2, 0)])
+def test_draft_never_goes_over_two_fixes(tmp_path, agents, done, calls):
+    run_dir, wt = make_run(tmp_path)
+    (run_dir / "lessons.md").write_text(LONG)
+    agentflow.save_state(run_dir, lessons_fixes=done)
+    agents.lessons = [LONG] * calls
+    with pytest.raises(agentflow.Stop):
+        agentflow.draft_lessons(run_dir, wt)
+    assert len(agents.calls) == calls
+
+
+def test_draft_escalates_when_the_agent_fails(tmp_path, agents):
+    run_dir, wt = make_run(tmp_path)
+    agents.lessons = [agentflow.AgentError("af-lessons: boom")]
+    with pytest.raises(agentflow.Stop):
+        agentflow.draft_lessons(run_dir, wt)
+    assert not (run_dir / "lessons.md").exists()
+    block = (run_dir / "escalations.md").read_text()
+    assert "af-lessons failed" in block and "boom" in block
