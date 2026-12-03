@@ -1,3 +1,4 @@
+import datetime
 import json
 import re
 import sys
@@ -190,3 +191,24 @@ def test_new_session_uses_session_id_and_error_keeps_subtype(tmp_path, fake):
     argv = json.loads(args.read_text())["argv"]
     assert e.value.subtype == "error_max_turns" and session["id"] == "s9"
     assert argv[argv.index("--session-id") + 1] == "s9" and "--resume" not in argv
+
+
+@pytest.mark.parametrize("text, resets", [
+    ("5-hour limit reached ∙ resets 3pm", "3pm"),
+    ("You've hit your limit · resets 3pm (Europe/London)", "3pm (Europe/London)"),
+    ("noise\nYOU'VE HIT YOUR LIMIT · resets 3pm\nmore noise", "3pm"),
+    ('{"result": "5-hour limit reached ∙ resets 3pm", "x": 1}', "3pm"),
+    ("Claude AI usage limit reached", "at an unknown time"),
+    ("Claude AI usage limit reached|soon", "at an unknown time"),
+    ("Claude AI usage limit reached|99999999999999999999", "at an unknown time"),
+    ("API Error: 500 internal server error", None),
+    ("rate limited, try again", None),
+    ("", None),
+])
+def test_usage_limit_table(text, resets):
+    assert agentflow.usage_limit(text) == resets
+
+
+def test_usage_limit_epoch_is_local_time():
+    want = datetime.datetime.fromtimestamp(1764694800).strftime("%Y-%m-%d %H:%M")
+    assert agentflow.usage_limit("Claude AI usage limit reached|1764694800") == want

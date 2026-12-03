@@ -34,6 +34,28 @@ class AgentError(Exception):
         self.subtype = subtype
 
 
+class UsageLimit(Exception):
+    """The Claude usage limit was hit. Not an AgentError: a fresh session would not help."""
+    def __init__(self, resets):
+        super().__init__(resets)
+        self.resets = resets
+
+
+def usage_limit(text):
+    """The reset time named by a usage-limit message, or None if text is not one."""
+    m = re.search(r"(?:usage limit reached|limit reached|hit your limit)([^\n\"]*)", text, re.IGNORECASE)
+    if not m:
+        return None
+    rest, unknown = m.group(1), "at an unknown time"
+    if rest.startswith("|"):
+        try:
+            return datetime.datetime.fromtimestamp(int(rest[1:].strip())).strftime("%Y-%m-%d %H:%M")
+        except (ValueError, OverflowError, OSError):
+            return unknown
+    when = re.search(r"\bresets\s+(.*)", rest, re.IGNORECASE)
+    return (when.group(1).strip() if when else "") or unknown
+
+
 def load_pipeline(path):
     with open(path, "rb") as f:
         steps = tomllib.load(f).get("step", [])
