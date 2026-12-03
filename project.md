@@ -4,7 +4,7 @@
 Personal agentic coding workflow on Claude Code: plan with critic loops, human approval, parallel coders in worktrees, deterministic test/CI gates, PR critics, one final PR to review. M0–M4 are built. A run goes: overview, your approval, then a spec and code per milestone. Up to `max_parallel` tasks run at once, each with its own worktree and PR. Checks, CI and a code critic gate each merge. The run ends as one green PR. `resume` continues stopped runs. M5 (research, memory) is next.
 
 ## Tech Stack
-Python 3.11+ stdlib runner around `claude -p --agent`; `gh`; git worktrees; pytest.
+Python 3.11+ stdlib runner around `claude -p --agent`; `gh`; git worktrees; pytest + pytest-xdist.
 
 ## Architecture
 See docs/design.md. `agentflow.py` is a generic runner; agent behaviour lives in `agents/af-*.md`, steps in `pipeline.toml`.
@@ -30,5 +30,5 @@ See docs/design.md. `agentflow.py` is a generic runner; agent behaviour lives in
 
 ## How to Run
 - `./install.sh` once
-- `python3 -m pytest -q tests`
+- `python3 -m pytest -q -n auto tests` (needs `pip install pytest-xdist`; about 1 minute)
 - In a target repo: `agentflow init`, then `agentflow run "<idea>"`; or a single agent: `echo "<spec>" | agentflow call plan-critic --schema <agentflow>/schemas/verdict.json`
