@@ -794,7 +794,24 @@ def make_worktree(target, run_dir, config):
     path.parent.mkdir(parents=True, exist_ok=True)
     git(target, "worktree", "add", "-b", f"af/{run_dir.name}", str(path), config["base_branch"])
     print(f"worktree: {path} (branch af/{run_dir.name})")
+    carry_decisions(target, run_dir, path)
     return path
+
+
+def carry_decisions(target, run_dir, wt):
+    """Move an untracked decisions.md with text from target into a commit on the run branch."""
+    name = ".agentflow/decisions.md"
+    if not decisions_text(target) or not git_proc(target, "ls-files", "--error-unmatch", name).returncode:
+        return
+    original, copy = Path(target) / name, wt / name
+    if copy.exists():
+        print("decisions.md: base branch has its own copy; left yours in place")
+        return
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(original, copy)
+    git(wt, "add", "-f", name)  # -f: the target may ignore it, and task worktrees need it
+    git(wt, "commit", "-q", "-m", f"{run_dir.name}: add {name}")
+    original.unlink()  # only now that the commit holds it
 
 
 def run_checks(cwd, config):
