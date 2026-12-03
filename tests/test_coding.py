@@ -48,7 +48,7 @@ def test_full_run_codes_each_milestone_and_opens_one_green_pr(repo, agents, monk
     run_dir, status = run(repo, monkeypatch)
     assert status == "done"
     assert agents.roles() == ["planner", "plan-critic", "spec-writer", "plan-critic", "coder", "pr-critic",
-                              "spec-writer", "plan-critic", "coder", "pr-critic"]
+                              "spec-writer", "plan-critic", "coder", "pr-critic", "lessons"]
     st = json.loads((run_dir / "state.json").read_text())
     wt = Path(st["worktree"])
     assert st["status"] == "done" and st["milestones"] == {"m1": "coded", "m2": "coded"}
