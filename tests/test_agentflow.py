@@ -62,7 +62,7 @@ def test_pipeline_fills_defaults_and_rejects_missing_keys(tmp_path):
     p = tmp_path / "p.toml"
     p.write_text('[[step]]\nrole = "x"\noutput = "y.md"\n')
     assert agentflow.load_pipeline(p)[0] == {"role": "x", "output": "y.md", "inputs": [], "critic": None, "cap": 2,
-                                             "check": None, "each": None, "gate": "always"}
+                                             "check": None, "each": None, "gate": "always", "deep": False}
     p.write_text('[[step]]\nrole = "x"\n')
     with pytest.raises(ValueError, match="output"):
         agentflow.load_pipeline(p)
@@ -135,12 +135,22 @@ def test_critics_can_return_structured_output():
     ('role = "x"\noutput = "y"\ncheck = "nope"', "check must be"),
     ('role = "x"\noutput = "y"\neach = "task"', "each must be"),
     ('role = "x"\noutput = "y"\ngate = "never"', "gate must be"),
+    ('role = "x"\noutput = "y"\ndeep = "yes"', "deep must be true or false"),
+    ('role = "x"\noutput = "y"\ndeep = 1', "deep must be true or false"),
+    ('role = "x"\noutput = "y"\ndeep = true\neach = "milestone"', "a deep step cannot have 'each'"),
 ])
 def test_pipeline_rejects_bad_keys(tmp_path, body, msg):
     p = tmp_path / "p.toml"
     p.write_text("[[step]]\n" + body + "\n")
     with pytest.raises(ValueError, match=re.escape(msg)):
         agentflow.load_pipeline(p)
+
+
+def test_pipeline_accepts_deep_and_notes(tmp_path):
+    p = tmp_path / "p.toml"
+    p.write_text('[[step]]\nrole = "x"\noutput = "y.md"\ncheck = "notes"\ndeep = true\n')
+    step = agentflow.load_pipeline(p)[0]
+    assert step["deep"] is True and step["check"] == "notes"
 
 
 def agent_text(role):

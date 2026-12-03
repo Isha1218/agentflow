@@ -32,7 +32,7 @@ base_branch = "main"
 max_parallel = 3
 """
 
-STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate"}
+STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate", "deep"}
 
 # Task threads share the run folder and the git repo.
 STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation.md, cost.jsonl
@@ -94,12 +94,17 @@ def load_pipeline(path):
         step.setdefault("check", None)
         step.setdefault("each", None)
         step.setdefault("gate", "always")
-        if step["check"] not in (None, "overview", "spec", "code"):
-            raise ValueError(f"{path}: step {i}: check must be 'overview', 'spec' or 'code'")
+        step.setdefault("deep", False)
+        if step["check"] not in (None, "overview", "spec", "notes", "code"):
+            raise ValueError(f"{path}: step {i}: check must be 'overview', 'spec', 'notes' or 'code'")
         if step["each"] not in (None, "milestone"):
             raise ValueError(f"{path}: step {i}: each must be 'milestone'")
         if step["gate"] not in ("always", "auto"):
             raise ValueError(f"{path}: step {i}: gate must be 'always' or 'auto'")
+        if not isinstance(step["deep"], bool):
+            raise ValueError(f"{path}: step {i}: deep must be true or false")
+        if step["deep"] and step["each"]:
+            raise ValueError(f"{path}: step {i}: a deep step cannot have 'each'")
     return steps
 
 
