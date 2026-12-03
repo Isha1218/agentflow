@@ -394,6 +394,24 @@ class Stop(Exception):
     """The run stopped and can be resumed (escalated)."""
 
 
+STOP = threading.Event()  # set by the first stop; every task then stops at its next checkpoint
+
+
+class Interrupted(Exception):
+    """A task saw that the run is stopping. Its state is already saved."""
+
+
+def checkpoint():
+    """A safe place to stop: before an agent call, a check run or the next CI poll, and after the merge lock."""
+    if STOP.is_set():
+        raise Interrupted()
+
+
+def pause(seconds):
+    """Sleep, but wake at once on a stop."""
+    STOP.wait(seconds)
+
+
 # ---------- Phase 1: planning ----------
 # A job is one document to write: {"step": step, "out": "specs/m1.md", "milestone": {...} or None}.
 # `cwd` is where agents run: the target repo, or the worktree once coding has started.
@@ -559,17 +577,20 @@ def run_step(job, run_dir, cwd):
 
 
 def escalate(run_dir, what, issues=None, report=None, stop=False):
-    """Write escalation.md and beep. stop=True also marks the run stopped (resumable) and raises Stop."""
+    """Write escalation.md and beep. stop=True also marks the run stopped (resumable) and raises Stop.
+    After another stop it writes nothing and raises Interrupted: the failure may be a side effect."""
     text = f"# Escalation\n\n{what}\n\n"
     for b in issues or []:
         text += f"- **{b['where']}**: {b['issue']}\n  - fix: {b['fix']}\n"
     if report:
         text += f"```\n{report.strip()[-4000:]}\n```\n"
     with STATE_LOCK:
+        checkpoint()
         (run_dir / "escalation.md").write_text(text)
+        if stop:
+            save_state(run_dir, status="escalated", stopped="escalated")
     print("\a" + text)
     if stop:
-        save_state(run_dir, status="escalated", stopped="escalated")
         raise Stop()
 
 
@@ -723,6 +744,7 @@ def make_worktree(target, run_dir, config):
 
 def run_checks(cwd, config):
     """Run test_cmd then lint_cmd. Returns (ok, report)."""
+    checkpoint()
     ok, report = True, ""
     cmds = [(k, config.get(k, "")) for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip()]
     if not cmds:
@@ -782,6 +804,7 @@ def coder_call(run_dir, cwd, key, mid, prompt, full, model=None):
             save_state(run_dir, sessions={"final": session_id},
                        **({} if finished is None else {"coder_finished": finished}))
 
+    checkpoint()
     saved = coder_session(run_dir, key)
     session = {"id": saved} if saved else {"id": str(uuid.uuid4()), "new": True}
     # Save the id and finished=False before the call, so an interrupt can resume it.
@@ -790,14 +813,16 @@ def coder_call(run_dir, cwd, key, mid, prompt, full, model=None):
         try:
             text = call("coder", prompt, run_dir, cwd=cwd, session=session, model=model)
         except AgentError as e:
-            if session.get("new") or e.subtype:
+            if session.get("new") or e.subtype or STOP.is_set():
                 raise
             print("  saved coder session not found; starting a fresh one")
             session = {"id": str(uuid.uuid4()), "new": True}
             record(session["id"])
+            checkpoint()
             text = call("coder", full + "\n" + prompt, run_dir, cwd=cwd, session=session, model=model)
     except AgentError as e:
         record(session["id"])
+        checkpoint()  # a coder killed by the stop is not a failure
         if e.subtype == "error_max_turns":
             return False
         raise
@@ -833,6 +858,7 @@ def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label, key=Non
     """Resume the coder until it finishes and checks pass: 3 tries, then 1 on Opus.
     The budget is the task's `retries`, or state['retries'] when key is None. Returns (ok, report)."""
     while True:
+        checkpoint()  # a stop must not use up a try
         tries = (load_task(run_dir, key) if key else load_state(run_dir)).get("retries", 0)
         if tries >= 4:
             return False, report
@@ -994,6 +1020,7 @@ def review_task(run_dir, job, twt, key, mid, task, full):
     if load_task(run_dir, key).get("critic_sha") == head:
         return True
     prompt = review_prompt(job, task, run_dir, twt)
+    checkpoint()
     try:
         verdict = call("pr-critic", prompt, run_dir, schema=VERDICT_SCHEMA, cwd=twt)
     except AgentError as e:
@@ -1086,6 +1113,8 @@ def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
         if load_task(run_dir, key).get("conflicts", 0) >= 1:
             give_up(f"merge conflict with {branch} again.")
         print(f"  conflict with {branch}: {', '.join(files)}")
+        # If a stop lands before the coder finishes, settle_merge sees this and aborts the merge on resume.
+        save_task(run_dir, key, finished=False)
         message = section("Merge conflict", f"Merging {upstream} into your branch conflicted in:\n" +
                           "".join(f"- {f}\n" for f in files)) + \
             "Resolve the conflicts, keeping the intent of both sides. git add the files and commit the merge. " \
@@ -1293,7 +1322,7 @@ def ci_report(wt, failing):
 def wait_ci(wt, pr, name, timeout=900, interval=30, sleep=None, now=None):
     """Poll until every check called `name` on the PR head is exactly pass.
     Returns ("pass" | "fail" | "stuck", report)."""
-    sleep, now = sleep or time.sleep, now or time.monotonic
+    sleep, now = sleep or pause, now or time.monotonic
     start, seen, last_err = now(), set(), ""
     while now() - start < timeout:
         head = git(wt, "rev-parse", "HEAD")
@@ -1314,6 +1343,7 @@ def wait_ci(wt, pr, name, timeout=900, interval=30, sleep=None, now=None):
                 print(f"  ci {name}: pass")
                 return "pass", ""
         sleep(interval)
+        checkpoint()
     return "stuck", f"no '{name}' pass within {timeout // 60} minutes. checks seen: {sorted(seen) or 'none'}. {last_err}"
 
 

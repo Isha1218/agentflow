@@ -78,6 +78,14 @@ class Agents:
 import re  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_leftover_stop():
+    """STOP is global: a test that stops a run must not stop the next test."""
+    agentflow.STOP.clear()
+    yield
+    agentflow.STOP.clear()
+
+
 @pytest.fixture
 def agents(monkeypatch):
     a = Agents()
@@ -107,6 +115,7 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_GH_LOG", str(log))
     monkeypatch.setenv("FAKE_GH_CHECKS", str(checks))
     monkeypatch.setattr(agentflow.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agentflow, "pause", lambda s: None)
     return proj
 
 

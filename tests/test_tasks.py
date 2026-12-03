@@ -1,6 +1,7 @@
 """One worktree, branch and PR per task."""
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,34 @@ def test_save_task_from_many_threads_keeps_every_write(tmp_path):
     for t in threads:
         t.join()
     assert len(agentflow.load_state(tmp_path)["tasks"]) == 400
+
+
+PAUSE = agentflow.pause  # the repo fixture patches it
+
+
+def test_checkpoint_raises_only_after_a_stop():
+    agentflow.checkpoint()
+    agentflow.STOP.set()
+    with pytest.raises(agentflow.Interrupted):
+        agentflow.checkpoint()
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_escalate_after_a_stop_writes_nothing(tmp_path, capsys, stop):
+    agentflow.STOP.set()
+    with pytest.raises(agentflow.Interrupted):
+        agentflow.escalate(tmp_path, "boom", stop=stop)
+    assert list(tmp_path.iterdir()) == [] and capsys.readouterr().out == ""
+
+
+def test_wait_ci_stops_at_once(repo):
+    sh(repo, "git", "push", "-q", "-u", "origin", "main")
+    (repo.parent / "checks.json").write_text('["pending"]')
+    agentflow.STOP.set()
+    start = time.monotonic()
+    with pytest.raises(agentflow.Interrupted):
+        agentflow.wait_ci(repo, "pr", "pytest", sleep=PAUSE)
+    assert time.monotonic() - start < 10  # one poll interval is 30 seconds
 
 
 def test_task_names(tmp_path):
