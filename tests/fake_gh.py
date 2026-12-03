@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Stand-in for gh. Logs argv to $FAKE_GH_LOG. `pr checks` replies pop from $FAKE_GH_CHECKS.
 PRs are stored in $FAKE_GH_LOG.prs.json; `pr merge` moves the real base branch on origin."""
-import json, os, subprocess, sys
+import fcntl, json, os, subprocess, sys
+
+lock = open(os.environ["FAKE_GH_LOG"] + ".lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)  # task threads call gh at once; the store and queue are plain files
 
 args = sys.argv[1:]
 with open(os.environ["FAKE_GH_LOG"], "a") as f:

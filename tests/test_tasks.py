@@ -1,4 +1,5 @@
 """One worktree, branch and PR per task."""
+import io
 import json
 import threading
 import time
@@ -46,14 +47,54 @@ def merged(*keys, **other):
     return {"tasks": {**{k: {"status": "merged"} for k in keys}, **other}}
 
 
-def test_next_task_takes_list_order_and_waits_for_deps():
-    tasks = [task("t1", "t2"), task("t2"), task("t3")]
-    assert agentflow.next_task(tasks, {}, "m1")["id"] == "t2"  # t1 waits for t2
-    assert agentflow.next_task(tasks, merged("m1-t2"), "m1")["id"] == "t1"
-    assert agentflow.next_task(tasks, merged("m1-t2", "m1-t1"), "m1")["id"] == "t3"
-    assert agentflow.next_task(tasks, merged("m1-t1", "m1-t2", "m1-t3"), "m1") is None
+def ready(tasks, state, running=()):
+    return [t["id"] for t in agentflow.ready_tasks(tasks, state, "m1", set(running))]
+
+
+def test_ready_tasks_take_list_order_and_wait_for_deps():
+    tasks = [task("t1", "t2"), task("t2"), task("t3"), task("t4", "t2", "t3")]
+    assert ready(tasks, {}) == ["t2", "t3"]
+    assert ready(tasks, {}, ["t2"]) == ["t3"]
+    assert ready(tasks, merged("m1-t2")) == ["t1", "t3"]
+    assert ready(tasks, merged("m1-t2", "m1-t3"), ["t1"]) == ["t4"]
+    assert ready(tasks, merged("m1-t1", "m1-t2", "m1-t3", "m1-t4")) == []
     # another milestone's merged tasks and unfinished ones do not count
-    assert agentflow.next_task(tasks, merged("m2-t2", **{"m1-t2": {"status": "ci"}}), "m1")["id"] == "t2"
+    assert ready(tasks, merged("m2-t2", **{"m1-t2": {"status": "ci"}})) == ["t2", "t3"]
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_parallel_accepts_whole_numbers(n):
+    assert agentflow.parallel({"max_parallel": n}) == n
+
+
+@pytest.mark.parametrize("n", [0, -1, "2", 1.5, True, None])
+def test_parallel_rejects_other_values(n):
+    with pytest.raises(RuntimeError, match="max_parallel must be a whole number of 1 or more"):
+        agentflow.parallel({"max_parallel": n})
+
+
+def test_task_output_prefixes_task_thread_lines_only():
+    stream = io.StringIO()
+    out = agentflow.TaskOutput(stream)
+
+    def work():
+        agentflow.TASK.key, agentflow.TASK.partial = "m1-t1", ""
+        print("a", "b", file=out)
+        print("two\nlines", file=out)
+    print("main", file=out)
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    print("  indented", file=out)
+    assert stream.getvalue() == "main\n[m1-t1] a b\n[m1-t1] two\n[m1-t1] lines\n  indented\n"
+
+
+def test_tasks_that_cannot_start_escalate(tmp_path, capsys):
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs" / "m1.tasks.json").write_text(json.dumps([task("t1", "t2"), task("t2", "t1")]))
+    with pytest.raises(agentflow.Stop):
+        agentflow.code_milestone({}, {"id": "m1"}, tmp_path, tmp_path, {"max_parallel": 2})
+    assert "tasks m1-t1, m1-t2 cannot start" in (tmp_path / "escalation.md").read_text()
 
 
 def test_save_task_merges_into_one_task_only(tmp_path):
@@ -221,10 +262,12 @@ def test_dependent_task_sees_the_merged_work_of_its_dep(repo, agents, monkeypatc
 
 
 def test_each_task_has_its_own_retry_budget(repo, agents, monkeypatch):
-    set_config(repo, test_cmd="test -f ok1.txt")
+    set_config(repo, test_cmd="case $PWD in *-t2) ;; *) test -f ok1.txt ;; esac")  # only t1 has to retry
     one_milestone(agents, monkeypatch, [task("t1"), task("t2")])
-    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 t1: b"),
-                    commit_file("ok1.txt", "m1 t1: ok"), commit_file("c.txt", "m1 t2: c")]
+    agents.coder_by_task = {
+        "m1-t1": [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 t1: b"),
+                  commit_file("ok1.txt", "m1 t1: ok")],
+        "m1-t2": [commit_file("c.txt", "m1 t2: c")]}
     run_dir, status = run(repo, monkeypatch)
     _, st = state_of(repo)
     assert status == "done"
@@ -250,7 +293,7 @@ def test_existing_task_branch_escalates(repo, agents, monkeypatch):
         run_name = Path(cwd).name.split("--")[0]
         sh(cwd, "git", "branch", f"af/{run_name}--m1-t2")
         return commit_file("a.txt", "m1 t1: a")(cwd)
-    one_milestone(agents, monkeypatch, [task("t1"), task("t2")])
+    one_milestone(agents, monkeypatch, [task("t1"), task("t2", "t1")])  # t2 starts after the squat
     agents.coder = [squat]
     answers(monkeypatch, "approve")
     with pytest.raises(SystemExit):

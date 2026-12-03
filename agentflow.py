@@ -2,6 +2,7 @@
 """agentflow: a generic runner that calls Claude Code agents headlessly."""
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 import tomllib
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent
@@ -31,6 +33,7 @@ STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate
 # Task threads share the run folder and the git repo.
 STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation.md, cost.jsonl
 GIT_LOCK = threading.Lock()     # every git command the script runs
+MERGE_LOCK = threading.RLock()  # one task at a time syncs and merges, or pushes af/<run>
 
 
 class AgentError(Exception):
@@ -380,14 +383,22 @@ def save_task(run_dir, key, **fields):
         save_state(run_dir, tasks={key: {**load_task(run_dir, key), **fields}})
 
 
-def next_task(tasks, state, mid):
-    """The first task in list order that is not merged and whose deps are all merged, or None."""
+def ready_tasks(tasks, state, mid, running):
+    """Tasks in list order that are not merged, not in running (task ids) and whose deps are all merged."""
     saved = state.get("tasks", {})
 
     def merged(tid):
         return saved.get(task_key(mid, tid), {}).get("status") == "merged"
 
-    return next((t for t in tasks if not merged(t["id"]) and all(map(merged, t["deps"]))), None)
+    return [t for t in tasks if not merged(t["id"]) and t["id"] not in running and all(map(merged, t["deps"]))]
+
+
+def parallel(config):
+    """How many tasks may run at once."""
+    n = config.get("max_parallel")
+    if type(n) is not int or n < 1:
+        raise RuntimeError("max_parallel must be a whole number of 1 or more")
+    return n
 
 
 class Stop(Exception):
@@ -395,6 +406,22 @@ class Stop(Exception):
 
 
 STOP = threading.Event()  # set by the first stop; every task then stops at its next checkpoint
+STOPPED = []              # the error of that first stop: it decides how the run ends
+
+
+def stop_all(error):
+    """Stop every task because of error. True if this is the first stop."""
+    with STATE_LOCK:
+        if STOP.is_set():
+            return False
+        STOPPED.append(error)
+        STOP.set()
+        return True
+
+
+def reset_stop():
+    STOPPED.clear()
+    STOP.clear()
 
 
 class Interrupted(Exception):
@@ -584,14 +611,16 @@ def escalate(run_dir, what, issues=None, report=None, stop=False):
         text += f"- **{b['where']}**: {b['issue']}\n  - fix: {b['fix']}\n"
     if report:
         text += f"```\n{report.strip()[-4000:]}\n```\n"
+    error = Stop()
     with STATE_LOCK:
         checkpoint()
         (run_dir / "escalation.md").write_text(text)
         if stop:
             save_state(run_dir, status="escalated", stopped="escalated")
+            stop_all(error)  # under the same lock, so a second escalation writes nothing
     print("\a" + text)
     if stop:
-        raise Stop()
+        raise error
 
 
 def total_cost(run_dir):
@@ -715,6 +744,7 @@ def task_worktree(wt, run_dir, key):
 
 def preflight(target, run_dir, config):
     """Cheap checks before any agent call. Raises RuntimeError with a readable message."""
+    parallel(config)
     branch, base = f"af/{run_dir.name}", config["base_branch"]
     if git_proc(target, "rev-parse", "--git-dir").returncode:
         raise RuntimeError(f"{target} is not a git repo")
@@ -957,9 +987,11 @@ def local_gate(run_dir, twt, config, key, mid, full, label, ran_out=False):
 
 def push_run_branch(run_dir, wt):
     """Push af/<run> so a task PR has a base. First take in commits that origin already has."""
-    if git(wt, "ls-remote", "--heads", "origin", f"af/{run_dir.name}"):
-        ff_run_branch(run_dir, wt)
-    push(run_dir, wt, f"af/{run_dir.name}", quiet=True)
+    with MERGE_LOCK:  # a push of a stale af/<run> would race a merge and be rejected
+        checkpoint()
+        if git(wt, "ls-remote", "--heads", "origin", f"af/{run_dir.name}"):
+            ff_run_branch(run_dir, wt)
+        push(run_dir, wt, f"af/{run_dir.name}", quiet=True)
 
 
 def task_pr_body(run_dir, mid, task):
@@ -1179,7 +1211,9 @@ def run_task(step, m, task, run_dir, wt, config):
     job = {"step": step, "out": step["output"].format(id=mid), "milestone": m}
     saved = load_task(run_dir, key)
     if saved.get("status") == "merging" and pr_merged(wt, saved["pr"]):
-        cleanup_task(run_dir, wt, key)  # stopped between the merge and the cleanup
+        with MERGE_LOCK:
+            checkpoint()
+            cleanup_task(run_dir, wt, key)  # stopped between the merge and the cleanup
         return
     resumed = bool(saved)
     print(f"task {key}: {saved.get('status', 'coding')}")
@@ -1192,24 +1226,101 @@ def run_task(step, m, task, run_dir, wt, config):
     if not load_task(run_dir, key).get("session"):
         ran_out = not coder_call(run_dir, twt, key, mid, full, full)
     task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job, ran_out)
-    sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job)
-    merge_task(run_dir, wt, key)
+    with MERGE_LOCK:
+        checkpoint()
+        sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job)
+        merge_task(run_dir, wt, key)
+
+
+TASK = threading.local()  # .key: the task this thread works on; .partial: its unfinished output line
+
+
+class TaskOutput:
+    """stdout while tasks run: each line a task thread prints starts with [key]."""
+    def __init__(self, stream):
+        self.stream, self.lock = stream, threading.Lock()
+
+    def write(self, text):
+        key, out = getattr(TASK, "key", None), text
+        if key:  # whole lines only, so two tasks never share one
+            *lines, TASK.partial = (TASK.partial + text).split("\n")
+            out = "".join(f"[{key}] {line}\n" for line in lines)
+        with self.lock:
+            self.stream.write(out)
+        return len(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def task_thread(step, m, task, run_dir, wt, config):
+    """run_task in a pool thread. The first stop is kept for the main thread; later errors print one line."""
+    TASK.key, TASK.partial = task_key(m["id"], task["id"]), ""
+    try:
+        checkpoint()
+        run_task(step, m, task, run_dir, wt, config)
+    except Interrupted:
+        pass
+    except BaseException as e:  # also a KeyboardInterrupt, which counts as Ctrl-C
+        if not stop_all(e) and STOPPED[:1] != [e]:
+            if isinstance(e, UsageLimit):
+                why = "usage limit hit"  # the reset time is printed once, for the first stop
+            else:
+                why = " ".join(str(e).split()) or type(e).__name__
+            print(f"stopped: {why}")
+    finally:
+        if TASK.partial:
+            print()
+        TASK.key = None
+
+
+def run_tasks(step, m, tasks, run_dir, wt, config, workers):
+    """Run each task in a thread once its deps are merged. After a stop, wait for the running ones,
+    then raise the first stop's error. A second Ctrl-C exits without waiting."""
+    pool = ThreadPoolExecutor(workers)
+    running, interrupts = {}, 0  # future -> task id
+    with contextlib.redirect_stdout(TaskOutput(sys.stdout)):
+        while True:
+            try:
+                if not STOP.is_set():
+                    ready = ready_tasks(tasks, load_state(run_dir), m["id"], set(running.values()))
+                    for task in ready[:workers - len(running)]:
+                        running[pool.submit(task_thread, step, m, task, run_dir, wt, config)] = task["id"]
+                if not running:
+                    pool.shutdown()
+                    break
+                # The timeout lets Ctrl-C reach the main thread.
+                for done in wait(running, timeout=1, return_when=FIRST_COMPLETED).done:
+                    del running[done]
+            except KeyboardInterrupt:
+                interrupts += 1
+                if interrupts > 1:
+                    sys.stdout.flush()
+                    os._exit(130)  # state files are written atomically, so resume still works
+                stop_all(KeyboardInterrupt())
+    if STOPPED:
+        raise STOPPED[0]
 
 
 def code_milestone(step, m, run_dir, wt, config):
-    """Run the milestone's tasks one at a time, each once its deps are merged."""
+    """Run the milestone's tasks, up to max_parallel at once, each once its deps are merged."""
     mid = m["id"]
+    workers = parallel(config)
+    reset_stop()
     path = run_dir / "specs" / f"{mid}.tasks.json"
     save_state(run_dir, status="coding", phase="code", milestone=mid)
     if not path.exists():
         escalate(run_dir, f"specs/{mid}.tasks.json is missing: fix the Tasks block of specs/{mid}.md.", stop=True)
     tasks = json.loads(path.read_text())
-    print(f"{mid}: coding")
-    while task := next_task(tasks, load_state(run_dir), mid):
-        run_task(step, m, task, run_dir, wt, config)
+    print(f"{mid}: coding ({len(tasks)} tasks, up to {workers} at once)")
+    run_tasks(step, m, tasks, run_dir, wt, config, workers)
+    saved = load_state(run_dir).get("tasks", {})
+    left = [key for t in tasks if saved.get(key := task_key(mid, t["id"]), {}).get("status") != "merged"]
+    if left:
+        escalate(run_dir, f"tasks {', '.join(left)} cannot start: check the deps in specs/{mid}.tasks.json.",
+                 stop=True)
     out = run_dir / step["output"].format(id=mid)
     out.parent.mkdir(parents=True, exist_ok=True)
-    saved = load_state(run_dir).get("tasks", {})
     rows = "".join(f"| {t['id']} {t['title'][:70]} | {saved[task_key(mid, t['id'])]['pr']} "
                    f"| {saved[task_key(mid, t['id'])]['commits']} |\n" for t in tasks)
     out.write_text(f"# {mid}\n\n| Task | PR | Commits |\n|---|---|---|\n{rows}")
@@ -1447,6 +1558,7 @@ def run(idea, target):
         sys.exit("no .agentflow/ here: run `agentflow init` first")
     steps = load_pipeline(af / "pipeline.toml")
     config = read_config(target)
+    reset_stop()
     coding = any(s["check"] == "code" for s in steps)
     run_dir = new_run_dir(af, idea)
     if coding:
@@ -1534,6 +1646,7 @@ def resume(name, target):
         lock(run_dir)
     except RuntimeError as e:
         sys.exit(f"error: {e}")
+    reset_stop()
     if state.get("stopped") == "escalated":
         save_state(run_dir, retries=0)
         for key, task in state.get("tasks", {}).items():
