@@ -969,6 +969,49 @@ def task_ci(run_dir, wt, twt, config, key, mid, task, full, label):
         return
 
 
+def review_task(run_dir, job, twt, key, mid, task, full):
+    """Run af-pr-critic on HEAD. True on a pass, which saves critic_sha. The first no resumes the coder
+    and returns False; a second no escalates."""
+    save_task(run_dir, key, status="review")
+    head = git(twt, "rev-parse", "HEAD")
+    if load_task(run_dir, key).get("critic_sha") == head:
+        return True
+    prompt = review_prompt(job, task, run_dir, twt)
+    try:
+        verdict = call("pr-critic", prompt, run_dir, schema=VERDICT_SCHEMA, cwd=twt)
+    except AgentError as e:
+        escalate(run_dir, f"Task {key}: af-pr-critic failed", report=str(e), stop=True)
+    vdir = run_dir / "verdicts"
+    vdir.mkdir(exist_ok=True)
+    n = len(list(vdir.glob(f"{key}-r[0-9]*.json"))) + 1
+    (vdir / f"{key}-r{n}.json").write_text(json.dumps(verdict, indent=2))
+    blocking = verdict["blocking"]
+    if verdict["verdict"] == "pass" or not blocking:
+        print("  pr-critic: pass")
+        save_task(run_dir, key, critic_sha=head)
+        return True
+    print(f"  pr-critic: no ({len(blocking)} blocking)")
+    if load_task(run_dir, key).get("critic_rounds", 0) >= 1:
+        escalate(run_dir, f"Task {key}: the code critic still says no after 2 rounds.", blocking, stop=True)
+    print("  coder fixes critic issues")
+    items = "".join(f"{b['where']}: {b['issue']} → {b['fix']}\n" for b in blocking)
+    message = section("The code critic said no", items) + "Fix these. Commit. End with ## Decisions.\n"
+    resume_coder(run_dir, twt, key, mid, message, full)
+    # Counted after the call, so an interrupted fix does not use up the one try.
+    save_task(run_dir, key, critic_rounds=1)
+    return False
+
+
+def task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job, ran_out=False):
+    """Local checks, then CI, then the code critic, until all three accept the same HEAD."""
+    while True:
+        local_gate(run_dir, twt, config, key, mid, full, label, ran_out)
+        task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
+        if review_task(run_dir, job, twt, key, mid, task, full):
+            return
+        ran_out = not load_task(run_dir, key).get("finished")
+
+
 def merging(cwd):
     return bool(git(cwd, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", check=False))
 
@@ -1002,7 +1045,7 @@ def settle_merge(run_dir, twt, key):
         escalate(run_dir, f"Task {key}: finish the merge in {twt}, then resume.", stop=True)
 
 
-def sync_task(run_dir, wt, twt, config, key, mid, task, full, label):
+def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
     """Merge the latest af/<run> into the task. A new commit means the gate runs again.
     A conflict resumes the coder once; after that it aborts the merge and escalates."""
     branch = f"af/{run_dir.name}"
@@ -1040,8 +1083,7 @@ def sync_task(run_dir, wt, twt, config, key, mid, task, full, label):
             give_up(f"merge conflict with {branch} is not resolved.")
     print(f"  synced with {branch}")
     if git(twt, "rev-parse", "HEAD") != before:
-        local_gate(run_dir, twt, config, key, mid, full, label)
-        task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
+        task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job)
 
 
 def ff_run_branch(run_dir, wt):
@@ -1101,9 +1143,8 @@ def run_task(step, m, task, run_dir, wt, config):
     ran_out = False
     if not load_task(run_dir, key).get("session"):
         ran_out = not coder_call(run_dir, twt, key, mid, full, full)
-    local_gate(run_dir, twt, config, key, mid, full, label, ran_out)
-    task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
-    sync_task(run_dir, wt, twt, config, key, mid, task, full, label)
+    task_gate(run_dir, wt, twt, config, key, mid, task, full, label, job, ran_out)
+    sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job)
     merge_task(run_dir, wt, key)
 
 
