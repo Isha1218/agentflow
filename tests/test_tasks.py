@@ -1,5 +1,6 @@
 """One worktree, branch and PR per task."""
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,18 @@ def test_save_task_merges_into_one_task_only(tmp_path):
     agentflow.save_task(tmp_path, "m1-t1", retries=2)
     assert agentflow.load_state(tmp_path)["tasks"] == {"m1-t1": {"status": "coding", "retries": 2},
                                                        "m1-t2": {"status": "ci"}}
+
+
+def test_save_task_from_many_threads_keeps_every_write(tmp_path):
+    def write(n):
+        for i in range(50):
+            agentflow.save_task(tmp_path, f"m1-t{n}-{i}", status="ci")
+    threads = [threading.Thread(target=write, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(agentflow.load_state(tmp_path)["tasks"]) == 400
 
 
 def test_task_names(tmp_path):

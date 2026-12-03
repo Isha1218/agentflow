@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import uuid
@@ -26,6 +27,10 @@ max_parallel = 3
 """
 
 STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate"}
+
+# Task threads share the run folder and the git repo.
+STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation.md, cost.jsonl
+GIT_LOCK = threading.Lock()     # every git command the script runs
 
 
 class AgentError(Exception):
@@ -166,7 +171,7 @@ def call(role, prompt, run_dir, schema=None, cwd=None, session=None, model=None)
         "subtype": out.get("subtype"),
         "session_id": out.get("session_id"),
     }
-    with open(run_dir / "cost.jsonl", "a") as f:
+    with STATE_LOCK, open(run_dir / "cost.jsonl", "a") as f:
         f.write(json.dumps(entry) + "\n")
     if session is not None and out.get("session_id"):
         session["id"] = out["session_id"]
@@ -339,16 +344,17 @@ def load_state(run_dir):
 
 def save_state(run_dir, **fields):
     """Merge fields into state.json (dict values merge one level) and write atomically."""
-    state = load_state(run_dir)
-    for key, value in fields.items():
-        if isinstance(value, dict) and isinstance(state.get(key), dict):
-            state[key] = {**state[key], **value}
-        else:
-            state[key] = value
-    tmp = run_dir / "state.json.tmp"
-    tmp.write_text(json.dumps(state, indent=1) + "\n")
-    tmp.replace(run_dir / "state.json")
-    return state
+    with STATE_LOCK:
+        state = load_state(run_dir)
+        for key, value in fields.items():
+            if isinstance(value, dict) and isinstance(state.get(key), dict):
+                state[key] = {**state[key], **value}
+            else:
+                state[key] = value
+        tmp = run_dir / "state.json.tmp"
+        tmp.write_text(json.dumps(state, indent=1) + "\n")
+        tmp.replace(run_dir / "state.json")
+        return state
 
 
 def read_config(target):
@@ -370,7 +376,8 @@ def load_task(run_dir, key):
 
 def save_task(run_dir, key, **fields):
     """Merge fields into state['tasks'][key] and write atomically."""
-    save_state(run_dir, tasks={key: {**load_task(run_dir, key), **fields}})
+    with STATE_LOCK:
+        save_state(run_dir, tasks={key: {**load_task(run_dir, key), **fields}})
 
 
 def next_task(tasks, state, mid):
@@ -558,7 +565,8 @@ def escalate(run_dir, what, issues=None, report=None, stop=False):
         text += f"- **{b['where']}**: {b['issue']}\n  - fix: {b['fix']}\n"
     if report:
         text += f"```\n{report.strip()[-4000:]}\n```\n"
-    (run_dir / "escalation.md").write_text(text)
+    with STATE_LOCK:
+        (run_dir / "escalation.md").write_text(text)
     print("\a" + text)
     if stop:
         save_state(run_dir, status="escalated", stopped="escalated")
@@ -651,8 +659,14 @@ def slugify(text):
 
 # ---------- Phase 2: coding ----------
 
+def git_proc(cwd, *args):
+    """Run git, one command at a time across threads. Returns the finished process."""
+    with GIT_LOCK:
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
+
+
 def git(cwd, *args, check=True):
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    proc = git_proc(cwd, *args)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -681,7 +695,7 @@ def task_worktree(wt, run_dir, key):
 def preflight(target, run_dir, config):
     """Cheap checks before any agent call. Raises RuntimeError with a readable message."""
     branch, base = f"af/{run_dir.name}", config["base_branch"]
-    if subprocess.run(["git", "rev-parse", "--git-dir"], cwd=target, capture_output=True).returncode:
+    if git_proc(target, "rev-parse", "--git-dir").returncode:
         raise RuntimeError(f"{target} is not a git repo")
     if git(target, "rev-parse", "--verify", "--quiet", base, check=False) == "":
         raise RuntimeError(f"no branch '{base}' (set base_branch in .agentflow/config.toml)")
@@ -743,14 +757,17 @@ def coder_decisions(text):
 
 def append_decisions(spec_path, items):
     """Insert '- (coder) ...' bullets at the end of the spec's Decisions section, skipping duplicates."""
-    text = spec_path.read_text()
-    new = [f"- (coder) {i}" for i in items if f"- (coder) {i}" not in text]
-    if not new:
-        return 0
-    m = re.search(r"^## Overview changes", text, re.MULTILINE)
-    at = m.start() if m else len(text)
-    spec_path.write_text(text[:at].rstrip() + "\n" + "\n".join(new) + "\n\n" + text[at:])
-    return len(new)
+    with STATE_LOCK:
+        text = spec_path.read_text()
+        new = [f"- (coder) {i}" for i in items if f"- (coder) {i}" not in text]
+        if not new:
+            return 0
+        m = re.search(r"^## Overview changes", text, re.MULTILINE)
+        at = m.start() if m else len(text)
+        tmp = spec_path.with_name(spec_path.name + ".tmp")  # other tasks read the spec without the lock
+        tmp.write_text(text[:at].rstrip() + "\n" + "\n".join(new) + "\n\n" + text[at:])
+        tmp.replace(spec_path)
+        return len(new)
 
 
 def coder_call(run_dir, cwd, key, mid, prompt, full, model=None):
@@ -852,8 +869,7 @@ def task_diff(run_dir, twt):
     """The task's own changes: the three-dot diff against the latest af/<run>, cut when very long."""
     branch = f"af/{run_dir.name}"
     git(twt, "fetch", "-q", "origin", branch)
-    proc = subprocess.run(["git", "diff", f"origin/{branch}...HEAD"], cwd=twt, capture_output=True,
-                          text=True, errors="replace")
+    proc = git_proc(twt, "diff", f"origin/{branch}...HEAD")
     if proc.returncode:
         raise RuntimeError(f"git diff origin/{branch}...HEAD: {proc.stderr.strip()}")
     if len(proc.stdout) <= MAX_DIFF:
@@ -890,9 +906,10 @@ def start_task(run_dir, wt, key):
         git(wt, "worktree", "add", "-q", str(twt), branch)
         return twt
     # State first: an interrupt before the worktree exists lands here again.
-    save_task(run_dir, key, status="coding", base=git(wt, "rev-parse", "HEAD"), session=None, finished=False,
+    base = git(wt, "rev-parse", f"af/{run_dir.name}")  # read once: another task's merge can move it
+    save_task(run_dir, key, status="coding", base=base, session=None, finished=False,
               retries=saved.get("retries", 0), conflicts=saved.get("conflicts", 0))
-    git(wt, "worktree", "add", "-q", "-b", branch, str(twt), f"af/{run_dir.name}")
+    git(wt, "worktree", "add", "-q", "-b", branch, str(twt), base)
     return twt
 
 
@@ -1053,7 +1070,7 @@ def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
     save_task(run_dir, key, status="sync")
     git(twt, "fetch", "-q", "origin", branch)
     before = git(twt, "rev-parse", "HEAD")
-    proc = subprocess.run(["git", "merge", "-q", "--no-edit", upstream], cwd=twt, capture_output=True, text=True)
+    proc = git_proc(twt, "merge", "-q", "--no-edit", upstream)
 
     def give_up(why):
         files_left = "\n".join(files)
@@ -1078,8 +1095,7 @@ def sync_task(run_dir, wt, twt, config, key, mid, task, full, label, job):
         save_task(run_dir, key, conflicts=1)
         if not unresolved(twt, files):
             finish_merge(twt)
-        if unresolved(twt, files) or subprocess.run(
-                ["git", "merge-base", "--is-ancestor", upstream, "HEAD"], cwd=twt).returncode:
+        if unresolved(twt, files) or git_proc(twt, "merge-base", "--is-ancestor", upstream, "HEAD").returncode:
             give_up(f"merge conflict with {branch} is not resolved.")
     print(f"  synced with {branch}")
     if git(twt, "rev-parse", "HEAD") != before:
@@ -1090,7 +1106,7 @@ def ff_run_branch(run_dir, wt):
     """Fetch af/<run> and fast-forward the run worktree to it."""
     branch = f"af/{run_dir.name}"
     for args in (("fetch", "-q", "origin", branch), ("merge", "-q", "--ff-only", f"origin/{branch}")):
-        proc = subprocess.run(["git", *args], cwd=wt, capture_output=True, text=True)
+        proc = git_proc(wt, *args)
         if proc.returncode:
             escalate(run_dir, f"{branch} has local commits: it cannot fast-forward.", report=proc.stderr, stop=True)
 
@@ -1226,7 +1242,7 @@ def pr_body(run_dir, wt, repo_url, base_branch, short=False):
 
 
 def push(run_dir, cwd, branch, quiet=False):
-    proc = subprocess.run(["git", "push", "-q", "-u", "origin", branch], cwd=cwd, capture_output=True, text=True)
+    proc = git_proc(cwd, "push", "-q", "-u", "origin", branch)
     if proc.returncode:
         escalate(run_dir, "git push was rejected.", report=proc.stderr, stop=True)
     if not quiet:
