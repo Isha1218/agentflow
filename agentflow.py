@@ -32,7 +32,7 @@ base_branch = "main"
 max_parallel = 3
 """
 
-STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate"}
+STEP_KEYS = {"role", "output", "inputs", "critic", "cap", "check", "each", "gate", "deep"}
 
 # Task threads share the run folder and the git repo.
 STATE_LOCK = threading.RLock()  # state.json, spec decisions, escalation.md, cost.jsonl
@@ -94,12 +94,17 @@ def load_pipeline(path):
         step.setdefault("check", None)
         step.setdefault("each", None)
         step.setdefault("gate", "always")
-        if step["check"] not in (None, "overview", "spec", "code"):
-            raise ValueError(f"{path}: step {i}: check must be 'overview', 'spec' or 'code'")
+        step.setdefault("deep", False)
+        if step["check"] not in (None, "overview", "spec", "notes", "code"):
+            raise ValueError(f"{path}: step {i}: check must be 'overview', 'spec', 'notes' or 'code'")
         if step["each"] not in (None, "milestone"):
             raise ValueError(f"{path}: step {i}: each must be 'milestone'")
         if step["gate"] not in ("always", "auto"):
             raise ValueError(f"{path}: step {i}: gate must be 'always' or 'auto'")
+        if not isinstance(step["deep"], bool):
+            raise ValueError(f"{path}: step {i}: deep must be true or false")
+        if step["deep"] and step["each"]:
+            raise ValueError(f"{path}: step {i}: a deep step cannot have 'each'")
     return steps
 
 
@@ -1558,12 +1563,14 @@ def stopped_run(run_dir, how, resets=None):
     print(f"run cost so far: ${total_cost(run_dir):.2f}")
 
 
-def run(idea, target):
+def run(idea, target, deep=False):
     target = Path(target)
     af = target / ".agentflow"
     if not af.exists():
         sys.exit("no .agentflow/ here: run `agentflow init` first")
     steps = load_pipeline(af / "pipeline.toml")
+    if deep and not any(s["deep"] for s in steps):
+        sys.exit("error: pipeline has no deep steps: delete .agentflow/pipeline.toml and run agentflow init")
     config = read_config(target)
     reset_stop()
     coding = any(s["check"] == "code" for s in steps)
@@ -1575,11 +1582,11 @@ def run(idea, target):
             shutil.rmtree(run_dir)
             sys.exit(f"error: {e}")
     (run_dir / "idea.md").write_text(idea.strip() + "\n")
-    save_state(run_dir, status="planning", specs={}, milestones={})
+    save_state(run_dir, status="planning", specs={}, milestones={}, deep=deep)
     lock(run_dir)
     print(f"run: {run_dir}")
     try:
-        return run_dir, plan_and_code(steps, run_dir, target, config, coding)
+        return run_dir, plan_and_code(steps, run_dir, target, config, coding, deep)
     except (KeyboardInterrupt, EOFError):
         stopped_run(run_dir, "interrupted")
         raise SystemExit(130)
@@ -1593,8 +1600,10 @@ def run(idea, target):
         (run_dir / "run.lock").unlink(missing_ok=True)
 
 
-def plan_and_code(steps, run_dir, target, config, coding):
-    for step in [s for s in steps if not s["each"]]:
+def plan_and_code(steps, run_dir, target, config, coding, deep=False):
+    for step in [s for s in steps if not s["each"] and (deep or not s["deep"])]:
+        if deep and step["check"] == "overview":
+            step = {**step, "cap": 3}
         job = {"step": step, "out": step["output"], "milestone": None}
         issues = run_step(job, run_dir, target)
         if issues:
@@ -1694,6 +1703,7 @@ def main(argv=None):
     c.add_argument("--run", default=None, help="run directory for cost.jsonl")
     r = sub.add_parser("run", help="plan an idea, then code it and open a PR")
     r.add_argument("idea")
+    r.add_argument("--deep", action="store_true", help="research and design before planning")
     s = sub.add_parser("resume", help="continue a stopped run")
     s.add_argument("run")
     args = parser.parse_args(argv)
@@ -1712,7 +1722,7 @@ def main(argv=None):
     else:
         try:
             if args.cmd == "run":
-                run(args.idea, Path.cwd())
+                run(args.idea, Path.cwd(), deep=args.deep)
             else:
                 resume(args.run, Path.cwd())
         except (AgentError, RuntimeError) as e:

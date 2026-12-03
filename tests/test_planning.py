@@ -287,6 +287,99 @@ def test_cli_run(target, agents, monkeypatch):
     assert roles(calls)[0] == "planner"
 
 
+# ----- --deep -----
+
+DEEP_STEPS = """
+[[step]]
+role = "researcher"
+inputs = ["idea.md"]
+output = "research.md"
+critic = "plan-critic"
+check = "notes"
+deep = true
+gate = "auto"
+
+[[step]]
+role = "architect"
+inputs = ["idea.md", "research.md"]
+output = "architecture.md"
+critic = "plan-critic"
+check = "notes"
+deep = true
+gate = "auto"
+"""
+
+
+@pytest.fixture
+def deep_target(target):
+    (target / ".agentflow" / "pipeline.toml").write_text(DEEP_STEPS + PLANNING_ONLY)
+    return target
+
+
+def deep_script(script):
+    happy(script, 1)
+    script["planner"] = [overview(MS[:1])]
+    script["researcher"] = ["Notes on prior art.\n"]
+    script["architect"] = ["Notes on design.\n"]
+    script["plan-critic"] = [PASS] * 4
+
+
+def test_run_without_deep_skips_deep_steps(deep_target, agents, monkeypatch):
+    script, calls = agents
+    happy(script)
+    answers(monkeypatch, "approve")
+    run_dir, status = agentflow.run("idea", deep_target)
+    assert status == "ready"
+    assert roles(calls) == ["planner", "plan-critic", "spec-writer", "plan-critic", "spec-writer", "plan-critic"]
+    assert state(run_dir)["deep"] is False
+    assert not (run_dir / "research.md").exists() and not (run_dir / "architecture.md").exists()
+
+
+def test_deep_run_does_notes_steps_first_without_asking(deep_target, agents, monkeypatch):
+    script, calls = agents
+    deep_script(script)
+    answers(monkeypatch, "approve")  # the only gate is the overview's
+    run_dir, status = agentflow.run("idea", deep_target, deep=True)
+    assert status == "ready"
+    assert roles(calls) == ["researcher", "plan-critic", "architect", "plan-critic", "planner", "plan-critic",
+                            "spec-writer", "plan-critic"]
+    assert state(run_dir)["deep"] is True
+    assert (run_dir / "research.md").exists() and (run_dir / "architecture.md").exists()
+
+
+@pytest.mark.parametrize("deep", [True, False])
+def test_overview_gets_a_third_critic_round_only_with_deep(deep_target, agents, monkeypatch, deep):
+    script, calls = agents
+    deep_script(script)
+    script["planner"] = [overview(MS[:1])] * 3
+    notes = [PASS, PASS] if deep else []
+    script["plan-critic"] = notes + [BLOCK, BLOCK] + ([PASS] if deep else []) + [PASS]
+    answers(monkeypatch, "approve")
+    run_dir, status = agentflow.run("idea", deep_target, deep=deep)
+    assert status == "ready"
+    assert roles(calls).count("planner") == (3 if deep else 2)
+    assert (run_dir / "escalation.md").exists() is not deep
+
+
+def test_deep_with_no_deep_steps_exits_before_any_call(target, agents):
+    _, calls = agents
+    with pytest.raises(SystemExit) as e:
+        agentflow.run("idea", target, deep=True)
+    assert e.value.code == ("error: pipeline has no deep steps: "
+                            "delete .agentflow/pipeline.toml and run agentflow init")
+    assert not calls
+    assert not list((target / ".agentflow" / "runs").iterdir())
+
+
+def test_cli_run_deep(deep_target, agents, monkeypatch):
+    script, calls = agents
+    deep_script(script)
+    answers(monkeypatch, "approve")
+    monkeypatch.chdir(deep_target)
+    agentflow.main(["run", "--deep", "an idea"])
+    assert roles(calls)[0] == "researcher"
+
+
 def test_slugify():
     assert agentflow.slugify("Add a Dark-mode toggle to settings page!") == "add-a-dark-mode-toggle"
     assert agentflow.slugify("!!!") == "run"
