@@ -1,6 +1,7 @@
 """Tasks of a milestone run at once, merge one at a time, and stop together."""
 import _thread
 import json
+import signal as signals  # signal() below is a test helper
 import threading
 from pathlib import Path
 
@@ -149,7 +150,16 @@ def test_escalation_stops_the_other_tasks_and_resume_finishes(repo, agents, monk
     all_merged_once(repo)
 
 
+@pytest.fixture
+def ctrl_c_works():
+    """interrupt_main() does nothing if SIGINT is ignored, as it is when pytest runs in the background."""
+    old = signals.signal(signals.SIGINT, signals.default_int_handler)
+    yield
+    signals.signal(signals.SIGINT, old)
+
+
 @three
+@pytest.mark.usefixtures("ctrl_c_works")
 def test_ctrl_c_stops_the_tasks_and_resume_finishes(repo, agents, monkeypatch, capsys):
     one_milestone(agents, monkeypatch, DIAMOND)
     meet = pair()
@@ -169,6 +179,7 @@ def test_ctrl_c_stops_the_tasks_and_resume_finishes(repo, agents, monkeypatch, c
 
 
 @three
+@pytest.mark.usefixtures("ctrl_c_works")
 def test_second_ctrl_c_exits_without_waiting(repo, agents, monkeypatch):
     one_milestone(agents, monkeypatch, [task("t1")])
     exited = threading.Event()
