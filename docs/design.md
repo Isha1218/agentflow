@@ -63,6 +63,7 @@ flowchart LR
 ```
 
 - The critic never sees code that fails tests.
+- Before each push, a task merges in the latest feature branch. GitHub runs no CI on a PR that conflicts with its base.
 - Sync merges the latest `af/<run>` into the task. A new commit means checks, CI and critic run again.
 - A merge needs CI and the critic to approve the **same** commit. The script checks this.
 - CI must report exactly `pass`. A check that merely exists does not count.
