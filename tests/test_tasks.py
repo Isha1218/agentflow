@@ -166,3 +166,133 @@ def test_existing_task_branch_escalates(repo, agents, monkeypatch):
     run_dir, st = state_of(repo)
     assert f"af/{run_dir.name}--m1-t2 exists" in (run_dir / "escalation.md").read_text()
     assert "m1-t2" not in st["tasks"]
+
+
+# ----- sync -----
+
+def move_run_branch(cwd, name, text):
+    """Commit a file on origin's af/<run> from a separate clone, as someone else would."""
+    run_name = Path(cwd).name.split("--")[0]
+    other = Path(cwd).parent.parent / f"other-{name}"
+    url = sh(cwd, "git", "remote", "get-url", "origin")
+    sh(Path(cwd).parent, "git", "clone", "-q", url, str(other))
+    base = sh(Path(cwd).parent / run_name, "git", "rev-parse", "HEAD")
+    if not sh(other, "git", "ls-remote", "--heads", "origin", f"af/{run_name}"):
+        sh(other, "git", "push", "-q", "origin", f"{base}:refs/heads/af/{run_name}")
+    sh(other, "git", "fetch", "-q")
+    sh(other, "git", "checkout", "-q", f"af/{run_name}")
+    (other / name).write_text(text)
+    sh(other, "git", "add", "-A")
+    sh(other, "git", "commit", "-q", "-m", f"other: {name}")
+    sh(other, "git", "push", "-q")
+
+
+def moved(name, text, action):
+    def act(cwd):
+        move_run_branch(cwd, name, text)
+        return action(cwd)
+    return act
+
+
+def resolve(text, then=None):
+    """The coder resolves same.txt and commits the merge."""
+    def act(cwd):
+        assert "<<<<<<<" in (Path(cwd) / "same.txt").read_text()
+        (Path(cwd) / "same.txt").write_text(text)
+        sh(cwd, "git", "add", "-A")
+        sh(cwd, "git", "commit", "-q", "--no-edit")
+        return then or "done\n## Decisions\nNone\n"
+    return act
+
+
+def test_moved_run_branch_is_merged_and_the_gate_runs_again(repo, agents, monkeypatch, tmp_path):
+    count = tmp_path / "checks-run"
+    set_config(repo, test_cmd=f"echo x >> {count}")
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [moved("other.txt", "x\n", commit_file("a.txt", "m1 t1: a"))]
+    run_dir, status = run(repo, monkeypatch)
+    _, st = state_of(repo)
+    wt = Path(st["worktree"])
+    assert status == "done" and len(count.read_text().split()) == 2  # before and after sync
+    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 3  # task twice, final once
+    merge = [a for a in gh_log(repo) if a[:2] == ["pr", "merge"]][0]
+    assert merge[-1] == st["tasks"]["m1-t1"]["passed_sha"]
+    assert (wt / "a.txt").exists() and (wt / "other.txt").exists()
+    assert st["tasks"]["m1-t1"]["commits"] == 1
+
+
+def test_unmoved_run_branch_does_not_rerun_the_gate(repo, agents, monkeypatch, tmp_path):
+    count = tmp_path / "checks-run"
+    set_config(repo, test_cmd=f"echo x >> {count}")
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    run(repo, monkeypatch)
+    assert len(count.read_text().split()) == 1
+
+
+def conflicting():
+    return moved("same.txt", "theirs\n", commit_file("same.txt", "m1 t1: mine"))
+
+
+def test_conflict_is_resolved_by_the_coder_then_merged(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [conflicting(), resolve("both\n")]
+    run_dir, status = run(repo, monkeypatch)
+    _, st = state_of(repo)
+    assert status == "done" and st["tasks"]["m1-t1"]["conflicts"] == 1
+    assert (Path(st["worktree"]) / "same.txt").read_text() == "both\n"
+    fix = [c for c in agents.calls if c["role"] == "coder"][1]
+    assert "Merge conflict" in fix["prompt"] and "- same.txt" in fix["prompt"] and not fix["session"].get("new")
+
+
+@pytest.mark.parametrize("bad", ["untouched", "markers committed", "merge aborted"])
+def test_unresolved_conflict_aborts_the_merge_and_escalates(repo, agents, monkeypatch, bad):
+    def attempt(cwd):
+        if bad == "markers committed":
+            sh(cwd, "git", "add", "-A")
+            sh(cwd, "git", "commit", "-q", "--no-edit")
+        if bad == "merge aborted":
+            sh(cwd, "git", "merge", "--abort")
+        return "gave up\n## Decisions\nNone\n"
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [conflicting(), attempt]
+    answers(monkeypatch, "approve")
+    with pytest.raises(SystemExit):
+        agentflow.run("make two files", repo)
+    run_dir, st = state_of(repo)
+    twt = agentflow.task_worktree(Path(st["worktree"]), run_dir, "m1-t1")
+    assert "not resolved" in (run_dir / "escalation.md").read_text()
+    assert not agentflow.merging(twt) and (twt / "same.txt").read_text() == "x\n"
+    assert sh(twt, "git", "log", "-1", "--format=%s") == "m1 t1: mine"
+    assert not [a for a in gh_log(repo) if a[:2] == ["pr", "merge"]]
+
+
+def test_second_conflict_escalates_without_calling_the_coder(repo, agents, monkeypatch):
+    one_milestone(agents, monkeypatch, [task("t1")])
+    agents.coder = [conflicting(), resolve("both\n")]
+    real_ci = agentflow.wait_ci
+    polls = []
+
+    def moving_ci(cwd, *a, **k):
+        polls.append(cwd)
+        if len(polls) == 2:  # af/<run> moves again while the resolved task is in CI
+            move_run_branch(cwd, "late.txt", "x\n")
+        return real_ci(cwd, *a, **k)
+    monkeypatch.setattr(agentflow, "wait_ci", moving_ci)
+    real_sync = agentflow.sync_task
+
+    def sync_twice(*a):
+        real_sync(*a)
+        twt = a[2]
+        other = twt.parent.parent / "other-late.txt"
+        (other / "same.txt").write_text("theirs again\n")
+        sh(other, "git", "commit", "-q", "-am", "other: again")
+        sh(other, "git", "push", "-q")
+        real_sync(*a)
+    monkeypatch.setattr(agentflow, "sync_task", sync_twice)
+    answers(monkeypatch, "approve")
+    with pytest.raises(SystemExit):
+        agentflow.run("make two files", repo)
+    run_dir, _ = state_of(repo)
+    assert "again" in (run_dir / "escalation.md").read_text()
+    assert len([c for c in agents.calls if c["role"] == "coder"]) == 2

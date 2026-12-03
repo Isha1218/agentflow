@@ -878,7 +878,9 @@ def local_gate(run_dir, twt, config, key, mid, full, label, ran_out=False):
 
 
 def push_run_branch(run_dir, wt):
-    """Push af/<run> so a task PR has a base."""
+    """Push af/<run> so a task PR has a base. First take in commits that origin already has."""
+    if git(wt, "ls-remote", "--heads", "origin", f"af/{run_dir.name}"):
+        ff_run_branch(run_dir, wt)
     push(run_dir, wt, f"af/{run_dir.name}", quiet=True)
 
 
@@ -932,6 +934,81 @@ def task_ci(run_dir, wt, twt, config, key, mid, task, full, label):
         return
 
 
+def merging(cwd):
+    return bool(git(cwd, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", check=False))
+
+
+def unresolved(cwd, files):
+    """True if the index has unmerged entries or one of files still has conflict markers."""
+    if git(cwd, "diff", "--name-only", "--diff-filter=U"):
+        return True
+    return any(re.search(r"^(<<<<<<<|>>>>>>>) ", (Path(cwd) / f).read_text(errors="ignore"), re.MULTILINE)
+               for f in files if (Path(cwd) / f).is_file())
+
+
+def finish_merge(cwd):
+    """Commit a resolved merge that was left uncommitted."""
+    if merging(cwd):
+        git(cwd, "add", "-A")
+        git(cwd, "commit", "-q", "--no-edit")
+
+
+def settle_merge(run_dir, twt, key):
+    """A merge left open in the task worktree: commit it if resolved. If the coder was interrupted,
+    abort it so sync runs again. Otherwise it is a human's work: escalate and keep it."""
+    if not merging(twt):
+        return
+    if not unresolved(twt, git(twt, "diff", "--name-only", "HEAD").splitlines()):
+        finish_merge(twt)
+    elif not load_task(run_dir, key).get("finished"):
+        git(twt, "merge", "--abort")
+        save_task(run_dir, key, finished=True)  # the task itself was finished before sync
+    else:
+        escalate(run_dir, f"Task {key}: finish the merge in {twt}, then resume.", stop=True)
+
+
+def sync_task(run_dir, wt, twt, config, key, mid, task, full, label):
+    """Merge the latest af/<run> into the task. A new commit means the gate runs again.
+    A conflict resumes the coder once; after that it aborts the merge and escalates."""
+    branch = f"af/{run_dir.name}"
+    upstream = f"origin/{branch}"
+    save_task(run_dir, key, status="sync")
+    git(twt, "fetch", "-q", "origin", branch)
+    before = git(twt, "rev-parse", "HEAD")
+    proc = subprocess.run(["git", "merge", "-q", "--no-edit", upstream], cwd=twt, capture_output=True, text=True)
+
+    def give_up(why):
+        files_left = "\n".join(files)
+        git(twt, "merge", "--abort", check=False)
+        if git(twt, "rev-parse", "HEAD") != before:  # the coder committed a bad merge
+            git(twt, "reset", "-q", "--hard", before)
+        escalate(run_dir, f"Task {key}: {why}", report=files_left, stop=True)
+
+    if proc.returncode:
+        files = git(twt, "diff", "--name-only", "--diff-filter=U").splitlines()
+        if not files:
+            escalate(run_dir, f"Task {key}: git merge {upstream} failed.", report=proc.stderr or proc.stdout, stop=True)
+        if load_task(run_dir, key).get("conflicts", 0) >= 1:
+            give_up(f"merge conflict with {branch} again.")
+        print(f"  conflict with {branch}: {', '.join(files)}")
+        message = section("Merge conflict", f"Merging {upstream} into your branch conflicted in:\n" +
+                          "".join(f"- {f}\n" for f in files)) + \
+            "Resolve the conflicts, keeping the intent of both sides. git add the files and commit the merge. " \
+            "End with ## Decisions.\n"
+        resume_coder(run_dir, twt, key, mid, message, full)
+        # Counted after the call, so an interrupted fix does not use up the one try.
+        save_task(run_dir, key, conflicts=1)
+        if not unresolved(twt, files):
+            finish_merge(twt)
+        if unresolved(twt, files) or subprocess.run(
+                ["git", "merge-base", "--is-ancestor", upstream, "HEAD"], cwd=twt).returncode:
+            give_up(f"merge conflict with {branch} is not resolved.")
+    print(f"  synced with {branch}")
+    if git(twt, "rev-parse", "HEAD") != before:
+        local_gate(run_dir, twt, config, key, mid, full, label)
+        task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
+
+
 def ff_run_branch(run_dir, wt):
     """Fetch af/<run> and fast-forward the run worktree to it."""
     branch = f"af/{run_dir.name}"
@@ -976,12 +1053,14 @@ def run_task(step, m, task, run_dir, wt, config):
     twt = start_task(run_dir, wt, key)
     full = task_prompt(job, task, run_dir, twt, config)
     if resumed:
+        settle_merge(run_dir, twt, key)
         commit_leftovers(twt, f"{label}: uncommitted changes before resume")
     ran_out = False
     if not load_task(run_dir, key).get("session"):
         ran_out = not coder_call(run_dir, twt, key, mid, full, full)
     local_gate(run_dir, twt, config, key, mid, full, label, ran_out)
     task_ci(run_dir, wt, twt, config, key, mid, task, full, label)
+    sync_task(run_dir, wt, twt, config, key, mid, task, full, label)
     merge_task(run_dir, wt, key)
 
 
