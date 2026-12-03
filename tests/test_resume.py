@@ -22,6 +22,10 @@ def interrupt(cwd):
     return KeyboardInterrupt()
 
 
+def limit(cwd):
+    return agentflow.UsageLimit("3pm")
+
+
 def resume(proj, run_dir, monkeypatch, *replies):
     answers(monkeypatch, *replies)
     return agentflow.resume(run_dir.name, proj)
@@ -189,3 +193,52 @@ def test_live_lock_refused_stale_lock_replaced(tmp_path):
     (tmp_path / "run.lock").write_text("999999")
     agentflow.lock(tmp_path)
     assert (tmp_path / "run.lock").read_text() == str(os.getpid())
+
+
+def test_usage_limit_during_coder_stops_then_resume_finishes(repo, agents, monkeypatch, capsys):
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), limit]
+    run_dir, st = start(repo, monkeypatch, 130)
+    assert st["stopped"] == "interrupted" and st["milestone"] == "m2"
+    out = capsys.readouterr().out
+    assert "usage limit hit. it resets 3pm." in out and f"agentflow resume {run_dir.name}" in out
+    assert not (run_dir / "run.lock").exists()
+    n = len(agents.calls)
+    agents.coder = [limit]  # hitting it again stops the same way
+    with pytest.raises(SystemExit) as e:
+        resume(repo, run_dir, monkeypatch)
+    assert e.value.code == 130 and "resets 3pm" in capsys.readouterr().out
+    assert state_of(repo)[1]["stopped"] == "interrupted"
+    agents.coder = [commit_file("b.txt", "m2 t1: b")]
+    _, status = resume(repo, run_dir, monkeypatch)
+    later = agents.calls[n:]
+    assert status == "done" and [c["role"] for c in later] == ["coder", "coder"]  # no m1 work
+    assert {c["session"]["id"] for c in later} == {st["sessions"]["m2"]}
+    assert state_of(repo)[1]["status"] == "done"
+
+
+def test_usage_limit_during_check_retry_keeps_retries(repo, agents, monkeypatch):
+    set_config(repo, test_cmd="test -f good.txt")
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m1 try"), limit]
+    run_dir, st = start(repo, monkeypatch, 130)
+    assert st["retries"] == 2
+    agents.coder = [limit]
+    with pytest.raises(SystemExit):
+        resume(repo, run_dir, monkeypatch)
+    assert state_of(repo)[1]["retries"] == 3  # counted on from 2, not reset
+
+
+def test_usage_limit_during_plan_critic_resumes_at_the_gate(repo, agents, monkeypatch, capsys):
+    def limited(role, prompt, *a, **k):
+        result = agents(role, prompt, *a, **k)
+        if role == "plan-critic" and "# Spec to review: m2" in prompt:
+            raise agentflow.UsageLimit("3pm")
+        return result
+    monkeypatch.setattr(agentflow, "call", limited)
+    agents.coder = [commit_file("a.txt", "m1 t1: a")]
+    run_dir, st = start(repo, monkeypatch, 130)
+    assert st["phase"] == "spec" and st["milestone"] == "m2" and st["stopped"] == "interrupted"
+    n = len(agents.calls)
+    agents.coder = [commit_file("b.txt", "m2 t1: b")]
+    _, status = resume(repo, run_dir, monkeypatch, "approve")
+    assert status == "done" and "why: resumed" in capsys.readouterr().out
+    assert [c["role"] for c in agents.calls[n:]] == ["coder"]  # spec not rewritten, critic not rerun

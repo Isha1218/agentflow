@@ -1021,10 +1021,13 @@ def lock(run_dir):
     path.write_text(str(os.getpid()))
 
 
-def stopped_run(run_dir, how):
+def stopped_run(run_dir, how, resets=None):
+    if resets:
+        print(f"usage limit hit. it resets {resets}.")
     if how == "interrupted":
         save_state(run_dir, stopped="interrupted")
-        print(f"\ninterrupted. continue with: agentflow resume {run_dir.name}")
+        # The newline moves past a typed ^C; a usage limit has none.
+        print(("" if resets else "\n") + f"interrupted. continue with: agentflow resume {run_dir.name}")
     else:
         print(f"stopped. fix the cause, then: agentflow resume {run_dir.name}")
     print(f"run cost so far: ${total_cost(run_dir):.2f}")
@@ -1053,6 +1056,9 @@ def run(idea, target):
         return run_dir, plan_and_code(steps, run_dir, target, config, coding)
     except (KeyboardInterrupt, EOFError):
         stopped_run(run_dir, "interrupted")
+        raise SystemExit(130)
+    except UsageLimit as e:
+        stopped_run(run_dir, "interrupted", e.resets)
         raise SystemExit(130)
     except Stop:
         stopped_run(run_dir, "escalated")
@@ -1138,6 +1144,9 @@ def resume(name, target):
     except (KeyboardInterrupt, EOFError):
         stopped_run(run_dir, "interrupted")
         raise SystemExit(130)
+    except UsageLimit as e:
+        stopped_run(run_dir, "interrupted", e.resets)
+        raise SystemExit(130)
     except Stop:
         stopped_run(run_dir, "escalated")
         raise SystemExit(1)
@@ -1167,6 +1176,8 @@ def main(argv=None):
             result = call(args.role, sys.stdin.read(), run_dir, args.schema)
         except AgentError as e:
             sys.exit(f"error: {e}")
+        except UsageLimit as e:
+            sys.exit(f"error: usage limit hit. it resets {e.resets}.")
         print(json.dumps(result, indent=2) if isinstance(result, dict) else result)
     else:
         try:

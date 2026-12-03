@@ -1,4 +1,5 @@
 import datetime
+import io
 import json
 import re
 import sys
@@ -243,3 +244,12 @@ def test_call_limit_only_in_stderr_raises(tmp_path, monkeypatch):
 def test_call_success_mentioning_the_limit_does_not_raise(tmp_path, fake):
     fake(result(result=LIMIT))
     assert agentflow.call("planner", "x", tmp_path) == LIMIT
+
+
+def test_cli_call_reports_the_limit(tmp_path, fake, monkeypatch):
+    fake(result(is_error=True, result=LIMIT))
+    monkeypatch.setattr("sys.stdin", io.StringIO("x"))
+    with pytest.raises(SystemExit) as e:
+        agentflow.main(["call", "planner", "--run", str(tmp_path)])
+    # a string code means exit status 1
+    assert e.value.code == "error: usage limit hit. it resets 3pm."
