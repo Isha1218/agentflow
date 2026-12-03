@@ -1506,30 +1506,22 @@ def wait_ci(wt, pr, name, timeout=900, interval=30, sleep=None, now=None):
     return "stuck", f"no '{name}' pass within {timeout // 60} minutes. checks seen: {sorted(seen) or 'none'}. {last_err}"
 
 
-def finish(run_dir, wt, config, resumed=False):
-    """Copy specs, open the PR, then wait for CI, fixing failures within one shared budget."""
-    state = load_state(run_dir)
-    last = json.loads((run_dir / "milestones.json").read_text())[-1]["id"]
-    full = section("You are fixing CI for this run", f"Specs are in docs/specs/{run_dir.name}/.") + \
-        lessons_section(wt)
-    if not (resumed and state.get("phase") == "ci"):
-        save_state(run_dir, status="coded", phase="pr")
-        commit_leftovers(wt, f"{run_dir.name}: uncommitted changes")
-        copy_specs(run_dir, wt)
-        pr = open_pr(run_dir, wt, config)
-        save_state(run_dir, phase="ci", retries=0)
-    else:
-        pr = state["pr_url"]
-        commit_leftovers(wt, f"{run_dir.name}: uncommitted changes before resume")
-        _, pr_head, _ = gh(wt, "pr", "view", pr, "--json", "headRefOid", "-q", ".headRefOid")
-        if pr_head != git(wt, "rev-parse", "HEAD"):
-            ok, report = run_checks(wt, config)
+def sync_pr(run_dir, wt, config, pr, last, full):
+    """Bring the PR up to date with the worktree, running local checks first if HEAD moved."""
+    commit_leftovers(wt, f"{run_dir.name}: uncommitted changes before resume")
+    _, pr_head, _ = gh(wt, "pr", "view", pr, "--json", "headRefOid", "-q", ".headRefOid")
+    if pr_head != git(wt, "rev-parse", "HEAD"):
+        ok, report = run_checks(wt, config)
+        if not ok:
+            ok, report = fix_loop(run_dir, wt, config, last, pr_head, report, full, run_dir.name)
             if not ok:
-                ok, report = fix_loop(run_dir, wt, config, last, pr_head, report, full, run_dir.name)
-                if not ok:
-                    escalate(run_dir, "CI fixes: local checks still fail after the retry budget.", report=report, stop=True)
-            copy_specs(run_dir, wt)
-            open_pr(run_dir, wt, config)
+                escalate(run_dir, "CI fixes: local checks still fail after the retry budget.", report=report, stop=True)
+        copy_specs(run_dir, wt)
+        open_pr(run_dir, wt, config)
+
+
+def ci_loop(run_dir, wt, config, pr, last, full):
+    """Wait for CI to pass on the PR head, fixing failures within one shared budget."""
     name = config.get("ci_check_name", "").strip()
     if not name:
         print("no CI check configured; local checks are the gate")
@@ -1546,6 +1538,24 @@ def finish(run_dir, wt, config, resumed=False):
             escalate(run_dir, "CI still fails after 3 tries and 1 on Opus.", report=report, stop=True)
         copy_specs(run_dir, wt)
         open_pr(run_dir, wt, config)
+
+
+def finish(run_dir, wt, config, resumed=False):
+    """Copy specs, open the PR, then wait for CI, fixing failures within one shared budget."""
+    state = load_state(run_dir)
+    last = json.loads((run_dir / "milestones.json").read_text())[-1]["id"]
+    full = section("You are fixing CI for this run", f"Specs are in docs/specs/{run_dir.name}/.") + \
+        lessons_section(wt)
+    if not (resumed and state.get("phase") == "ci"):
+        save_state(run_dir, status="coded", phase="pr")
+        commit_leftovers(wt, f"{run_dir.name}: uncommitted changes")
+        copy_specs(run_dir, wt)
+        pr = open_pr(run_dir, wt, config)
+        save_state(run_dir, phase="ci", retries=0)
+    else:
+        pr = state["pr_url"]
+        sync_pr(run_dir, wt, config, pr, last, full)
+    ci_loop(run_dir, wt, config, pr, last, full)
     save_state(run_dir, status="done", phase=None)
     print(f"done. PR {pr} is green. You merge.")
 
