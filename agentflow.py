@@ -840,11 +840,38 @@ def fix_loop(run_dir, wt, config, mid, base, report, full_prompt, label, key=Non
 def task_prompt(job, task, run_dir, cwd, config):
     mid = job["milestone"]["id"]
     checks = "\n".join(f"- {k}: `{config[k]}`" for k in ("test_cmd", "lint_cmd") if config.get(k, "").strip())
-    spec = (run_dir / "specs" / f"{mid}.md").read_text()
     return context(job, run_dir, cwd) + section("Checks you must pass", checks or "none configured") + \
-        section("Your task", json.dumps(task, indent=2)) + \
-        section("Spec section", f"## {task['section']}\n\n{spec_section_text(spec, task['section'])}") + \
+        task_sections(run_dir, mid, task) + \
         f"Implement task `{task['id']}` only. Commit as `{mid} {task['id']}: {task['title']}`.\n"
+
+
+MAX_DIFF = 100_000
+
+
+def task_diff(run_dir, twt):
+    """The task's own changes: the three-dot diff against the latest af/<run>, cut when very long."""
+    branch = f"af/{run_dir.name}"
+    git(twt, "fetch", "-q", "origin", branch)
+    proc = subprocess.run(["git", "diff", f"origin/{branch}...HEAD"], cwd=twt, capture_output=True,
+                          text=True, errors="replace")
+    if proc.returncode:
+        raise RuntimeError(f"git diff origin/{branch}...HEAD: {proc.stderr.strip()}")
+    if len(proc.stdout) <= MAX_DIFF:
+        return proc.stdout
+    return proc.stdout[:MAX_DIFF] + f"\n\n[diff cut at {MAX_DIFF:,} characters; read the files in the worktree]\n"
+
+
+def task_sections(run_dir, mid, task):
+    """The task and its spec section, as the coder and the code critic see them."""
+    spec = (run_dir / "specs" / f"{mid}.md").read_text()
+    return section("Your task", json.dumps(task, indent=2)) + \
+        section("Spec section", f"## {task['section']}\n\n{spec_section_text(spec, task['section'])}")
+
+
+def review_prompt(job, task, run_dir, twt):
+    mid = job["milestone"]["id"]
+    return context(job, run_dir, twt) + task_sections(run_dir, mid, task) + \
+        f"# Task diff to review: {task_key(mid, task['id'])}\n\n{task_diff(run_dir, twt)}"
 
 
 def start_task(run_dir, wt, key):

@@ -88,6 +88,56 @@ def test_final_pr_ci_fixes_use_their_own_session(repo, agents, monkeypatch):
     assert "You are fixing CI for this run" not in second["prompt"]
 
 
+# ----- code critic: inputs -----
+
+def task_branch_repo(proj, tmp_path):
+    """proj on a task branch, with af/r1 on origin moved on and merged into it."""
+    run_dir = tmp_path / "r1"
+    sh(proj, "git", "push", "-q", "origin", "main:af/r1")
+    sh(proj, "git", "checkout", "-q", "-b", "upstream")
+    commit_file("upstream.txt", "other task")(proj)
+    sh(proj, "git", "push", "-q", "origin", "upstream:af/r1")
+    sh(proj, "git", "checkout", "-q", "-b", "task", "main")
+    commit_file("mine.txt", "m1 t1: mine")(proj)
+    sh(proj, "git", "merge", "-q", "--no-edit", "upstream")
+    return run_dir
+
+
+def test_task_diff_leaves_out_commits_from_the_run_branch(repo, tmp_path):
+    diff = agentflow.task_diff(task_branch_repo(repo, tmp_path), repo)
+    assert "mine.txt" in diff and "upstream.txt" not in diff and "diff cut" not in diff
+
+
+def test_task_diff_cuts_a_long_diff(repo, tmp_path):
+    run_dir = task_branch_repo(repo, tmp_path)
+    (repo / "big.txt").write_bytes(b"\xff\n" + b"y\n" * 100_000)
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-q", "-m", "big")
+    diff = agentflow.task_diff(run_dir, repo)
+    body, note = diff.split("\n\n[diff cut")
+    assert len(body) == 100_000 and "100,000 characters" in note
+
+
+def test_review_prompt_has_label_task_spec_section_and_diff(repo, tmp_path):
+    run_dir = task_branch_repo(repo, tmp_path)
+    (run_dir / "specs").mkdir(parents=True)
+    (run_dir / "overview.md").write_text("THE OVERVIEW\n")
+    (run_dir / "milestones.json").write_text(json.dumps([{"id": "m1", "title": "first"}]))
+    (run_dir / "specs" / "m1.md").write_text("## Behavior\nIt makes mine.txt.\n")
+    job = {"step": {"inputs": ["overview.md", "specs/{id}.md"]}, "milestone": {"id": "m1"}}
+    prompt = agentflow.review_prompt(job, task("t1"), run_dir, repo)
+    assert "THE OVERVIEW" in prompt
+    assert '# Your task\n\n{\n  "id": "t1"' in prompt
+    assert "# Spec section\n\n## Behavior\n\nIt makes mine.txt." in prompt
+    assert "# Task diff to review: m1-t1\n\ndiff --git a/mine.txt" in prompt
+
+
+def test_pr_critic_agent_is_read_only():
+    text = (agentflow.HOME / "agents" / "af-pr-critic.md").read_text()
+    assert "tools: Read, Grep, Glob, StructuredOutput\n" in text and "model: sonnet\n" in text
+    assert agentflow.max_turns("pr-critic") == 15 and "permissionMode" not in text
+
+
 # ----- run tests -----
 
 def one_milestone(agents, monkeypatch, tasks):

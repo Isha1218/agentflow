@@ -40,11 +40,13 @@ def commit_file(name, message=None, decisions="None"):
 
 
 class Agents:
-    """Scripted agents. Coder entries are callables run in the coder's cwd."""
+    """Scripted agents. Coder entries are callables run in the coder's cwd.
+    pr_critic entries are verdicts, exceptions or callables of cwd that return one; when empty it passes."""
 
     def __init__(self):
         self.calls = []
         self.coder = []
+        self.pr_critic = []
         self.ids = {"m1": ["m1"], "m2": ["m2"]}
 
     def __call__(self, role, prompt, run_dir, schema=None, cwd=None, session=None, model=None):
@@ -57,6 +59,12 @@ class Agents:
         if role == "spec-writer":
             mid = re.search(r'"id": "(m\d)"', prompt.split("# Milestone")[-1]).group(1)
             return spec(mid)
+        if role == "pr-critic":
+            reply = self.pr_critic.pop(0) if self.pr_critic else PASS
+            reply = reply(cwd) if callable(reply) else reply
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
         action = self.coder.pop(0)
         result = action(cwd)
         if isinstance(result, BaseException):
