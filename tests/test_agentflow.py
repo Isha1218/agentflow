@@ -36,33 +36,91 @@ def fake(tmp_path, monkeypatch):
 
 def test_init_creates_files_and_keeps_edits(tmp_path):
     af = agentflow.init(tmp_path)
-    for name in ("config.toml", "pipeline.toml", "decisions.md", ".gitignore"):
+    for name in ("config.toml", "pipeline.toml", ".gitignore"):
         assert (af / name).exists()
     assert (af / "runs").is_dir()
     assert (af / ".gitignore").read_text() == "runs/\n"
+    assert not (af / "decisions.md").exists()
     (af / "decisions.md").write_text("mine")
     agentflow.init(tmp_path)
     assert (af / "decisions.md").read_text() == "mine"
 
 
+def write_decisions(root, text):
+    (root / ".agentflow").mkdir(exist_ok=True)
+    (root / ".agentflow" / "decisions.md").write_text(text)
+
+
+@pytest.mark.parametrize("text, expected", [
+    (None, ""),
+    ("", ""),
+    ("# Decisions\n", ""),
+    ("# D\n\n## More\n  \n", ""),
+    ("# D\n- a\n", "# D\n- a"),
+    ("#1 rule: keep it short\n", "#1 rule: keep it short"),
+])
+def test_decisions_text(tmp_path, text, expected):
+    if text is not None:
+        write_decisions(tmp_path, text)
+    assert agentflow.decisions_text(tmp_path) == expected
+
+
+def test_context_adds_decisions_only_with_text(tmp_path):
+    job = {"step": {"inputs": []}, "out": "overview.md", "milestone": None}
+    title = "# Lessons from earlier runs (decisions.md)"
+    assert title not in agentflow.context(job, tmp_path, tmp_path)
+    write_decisions(tmp_path, "# Decisions\n")
+    assert title not in agentflow.context(job, tmp_path, tmp_path)
+    write_decisions(tmp_path, "- keep fakes in tests/\n")
+    text = agentflow.context(job, tmp_path, tmp_path)
+    assert f"{title}\n\n- keep fakes in tests/\n\n# Repo" in text
+
+
 def test_default_pipeline_loads():
     steps = agentflow.load_pipeline(agentflow.HOME / "pipeline.toml")
-    assert [s["role"] for s in steps] == ["planner", "spec-writer", "coder"]
-    assert steps[2]["check"] == "code" and "specs/{id}.md" in steps[2]["inputs"]
-    assert steps[0]["critic"] == steps[1]["critic"] == "plan-critic"
-    assert steps[1]["each"] == "milestone" and steps[1]["gate"] == "auto"
+    assert [s["role"] for s in steps] == ["researcher", "architect", "planner", "spec-writer", "coder"]
+    researcher, architect, planner, spec_writer, coder = steps
+    for step, output, inputs in ((researcher, "research.md", ["idea.md"]),
+                                 (architect, "architecture.md", ["idea.md", "research.md"])):
+        assert step["deep"] is True and step["check"] == "notes" and step["gate"] == "auto"
+        assert step["critic"] == "plan-critic" and step["cap"] == 2
+        assert step["output"] == output and step["inputs"] == inputs
+    assert planner["inputs"] == ["idea.md", "research.md", "architecture.md"]
+    assert not any(s["deep"] for s in (planner, spec_writer, coder))
+    assert coder["check"] == "code" and "specs/{id}.md" in coder["inputs"]
+    assert planner["critic"] == spec_writer["critic"] == "plan-critic"
+    assert spec_writer["each"] == "milestone" and spec_writer["gate"] == "auto"
     for step in steps:
         assert (agentflow.HOME / "agents" / f"af-{step['role']}.md").exists()
         if step["critic"]:
             assert (agentflow.HOME / "agents" / f"af-{step['critic']}.md").exists()
-    assert len(steps) == 3
+
+
+@pytest.mark.parametrize("role, model, tools, mode, turns", [
+    ("researcher", "sonnet", "Read, Grep, Glob, WebSearch, WebFetch", "default", 40),
+    ("architect", "opus", "Read, Grep, Glob", None, 30),
+])
+def test_deep_agent_settings(role, model, tools, mode, turns):
+    assert agentflow.agent_setting(role, "name") == f"af-{role}"
+    assert agentflow.agent_setting(role, "model") == model
+    assert agentflow.agent_setting(role, "tools") == tools
+    assert agentflow.agent_setting(role, "permissionMode") == mode
+    assert agentflow.max_turns(role) == turns
+
+
+def test_researcher_command_allows_web_tools(tmp_path, fake):
+    args = fake(result())
+    agentflow.call("researcher", "x", tmp_path)
+    argv = json.loads(args.read_text())["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == "default"
+    assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob,WebSearch,WebFetch"
 
 
 def test_pipeline_fills_defaults_and_rejects_missing_keys(tmp_path):
     p = tmp_path / "p.toml"
     p.write_text('[[step]]\nrole = "x"\noutput = "y.md"\n')
     assert agentflow.load_pipeline(p)[0] == {"role": "x", "output": "y.md", "inputs": [], "critic": None, "cap": 2,
-                                             "check": None, "each": None, "gate": "always"}
+                                             "check": None, "each": None, "gate": "always", "deep": False}
     p.write_text('[[step]]\nrole = "x"\n')
     with pytest.raises(ValueError, match="output"):
         agentflow.load_pipeline(p)
@@ -135,12 +193,22 @@ def test_critics_can_return_structured_output():
     ('role = "x"\noutput = "y"\ncheck = "nope"', "check must be"),
     ('role = "x"\noutput = "y"\neach = "task"', "each must be"),
     ('role = "x"\noutput = "y"\ngate = "never"', "gate must be"),
+    ('role = "x"\noutput = "y"\ndeep = "yes"', "deep must be true or false"),
+    ('role = "x"\noutput = "y"\ndeep = 1', "deep must be true or false"),
+    ('role = "x"\noutput = "y"\ndeep = true\neach = "milestone"', "a deep step cannot have 'each'"),
 ])
 def test_pipeline_rejects_bad_keys(tmp_path, body, msg):
     p = tmp_path / "p.toml"
     p.write_text("[[step]]\n" + body + "\n")
     with pytest.raises(ValueError, match=re.escape(msg)):
         agentflow.load_pipeline(p)
+
+
+def test_pipeline_accepts_deep_and_notes(tmp_path):
+    p = tmp_path / "p.toml"
+    p.write_text('[[step]]\nrole = "x"\noutput = "y.md"\ncheck = "notes"\ndeep = true\n')
+    step = agentflow.load_pipeline(p)[0]
+    assert step["deep"] is True and step["check"] == "notes"
 
 
 def agent_text(role):
@@ -157,6 +225,8 @@ def test_spec_writer_agent():
 def test_critic_prompt_scopes_by_document_type():
     text = agent_text("plan-critic")
     assert "# Overview to review" in text and "# Spec to review: <id>" in text
+    assert "# Notes to review: <file>" in text
+    assert "notes" in agentflow.agent_setting("plan-critic", "description")
     assert "Work that other milestones own is not missing" in text
     assert "task rules do not apply" in text
     assert "planned" in text

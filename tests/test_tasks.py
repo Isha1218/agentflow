@@ -135,6 +135,17 @@ def test_escalate_after_a_stop_writes_nothing(tmp_path, capsys, stop):
     assert list(tmp_path.iterdir()) == [] and capsys.readouterr().out == ""
 
 
+def test_every_escalation_is_added_to_escalations_md(tmp_path, monkeypatch):
+    times = iter([agentflow.datetime.datetime(2026, 12, 3, 14, m, 59) for m in (2, 7)])
+    monkeypatch.setattr(agentflow.datetime, "datetime", type("D", (), {"now": staticmethod(lambda: next(times))}))
+    agentflow.escalate(tmp_path, "first", [{"where": "## Goals", "issue": "vague", "fix": "say more"}])
+    agentflow.escalate(tmp_path, "second", report="trace\n")
+    assert (tmp_path / "escalation.md").read_text() == "# Escalation\n\nsecond\n\n```\ntrace\n```\n"
+    assert (tmp_path / "escalations.md").read_text() == (
+        "## Escalation 2026-12-03 14:02\n\nfirst\n\n- **## Goals**: vague\n  - fix: say more\n\n"
+        "## Escalation 2026-12-03 14:07\n\nsecond\n\n```\ntrace\n```\n\n")
+
+
 def test_wait_ci_stops_at_once(repo):
     sh(repo, "git", "push", "-q", "-u", "origin", "main")
     (repo.parent / "checks.json").write_text('["pending"]')
@@ -169,6 +180,24 @@ def test_final_pr_ci_fixes_use_their_own_session(repo, agents, monkeypatch):
     assert not second["session"].get("new") and second["session"]["id"] == st["sessions"]["final"]
     assert first["session"]["id"] == st["sessions"]["final"]
     assert "You are fixing CI for this run" not in second["prompt"]
+
+
+@pytest.mark.parametrize("lessons", ["- pin the CI python\n", None], ids=["lessons", "none"])
+def test_final_pr_ci_fix_prompt_has_decisions(repo, agents, monkeypatch, lessons):
+    if lessons:  # tracked, so the run worktree has it
+        (repo / ".agentflow" / "decisions.md").write_text(lessons)
+        sh(repo, "git", "add", "-f", ".agentflow/decisions.md")
+        sh(repo, "git", "commit", "-q", "-m", "lessons")
+        sh(repo, "git", "push", "-q", "origin", "main")
+    (repo.parent / "checks.json").write_text('["pass", "pass", "fail", "pass"]')  # the final PR fails once
+    agents.coder = [commit_file("a.txt", "m1 t1: a"), commit_file("b.txt", "m2 t1: b"),
+                    commit_file("ci.txt", "ci fix")]
+    answers(monkeypatch, "approve")
+    assert agentflow.run("make two files", repo)[1] == "done"
+    fix = [c for c in agents.calls if c["role"] == "coder"][-1]["prompt"]
+    assert "You are fixing CI for this run" in fix
+    section = "# Lessons from earlier runs (decisions.md)\n\n- pin the CI python\n"
+    assert (section in fix) if lessons else ("decisions.md" not in fix)
 
 
 # ----- code critic: inputs -----
@@ -361,8 +390,8 @@ def test_moved_run_branch_is_merged_and_the_gate_runs_again(repo, agents, monkey
     run_dir, status = run(repo, monkeypatch)
     _, st = state_of(repo)
     wt = Path(st["worktree"])
-    assert status == "done" and len(count.read_text().split()) == 2  # before and after sync
-    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 3  # task twice, final once
+    assert status == "done" and len(count.read_text().split()) == 3  # before and after sync, then the lessons
+    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 4  # task twice, final once, again after the lessons
     merge = [a for a in gh_log(repo) if a[:2] == ["pr", "merge"]][0]
     assert merge[-1] == st["tasks"]["m1-t1"]["passed_sha"]
     assert (wt / "a.txt").exists() and (wt / "other.txt").exists()
@@ -385,8 +414,8 @@ def test_run_branch_moved_while_coding_is_merged_before_the_first_push(repo, age
     monkeypatch.setattr(agentflow, "push", spy)
     _, status = run(repo, monkeypatch)
     assert status == "done" and pushed and all(pushed)
-    assert len(count.read_text().split()) == 2  # checks before and after the merge
-    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 2  # task once, final once
+    assert len(count.read_text().split()) == 3  # before and after the merge, then the lessons
+    assert len([a for a in gh_log(repo) if a[:2] == ["pr", "checks"]]) == 3  # task once, final once, again after the lessons
 
 
 def test_unmoved_run_branch_does_not_rerun_the_gate(repo, agents, monkeypatch, tmp_path):
@@ -395,7 +424,7 @@ def test_unmoved_run_branch_does_not_rerun_the_gate(repo, agents, monkeypatch, t
     one_milestone(agents, monkeypatch, [task("t1")])
     agents.coder = [commit_file("a.txt", "m1 t1: a")]
     run(repo, monkeypatch)
-    assert len(count.read_text().split()) == 1
+    assert len(count.read_text().split()) == 2  # the task gate once, then the lessons commit
 
 
 def conflicting():
@@ -510,7 +539,7 @@ def test_interrupted_task_resumes_without_a_second_merge(repo, agents, monkeypat
     n = len(agents.calls)
     assert resume(repo, run_dir) == "done"
     # only the review is left, and only if the stop came before it
-    assert agents.roles()[n:] == ([] if status == "merging" else ["pr-critic"])
+    assert agents.roles()[n:] == ([] if status == "merging" else ["pr-critic"]) + ["lessons"]
     _, st = state_of(repo)
     assert st["tasks"]["m2-t1"]["status"] == "merged"
     assert merges(repo) == [st["tasks"]["m1-t1"]["pr"], st["tasks"]["m2-t1"]["pr"]]  # each exactly once
@@ -627,8 +656,8 @@ def test_critic_pass_merges_the_sha_it_passed(repo, agents, monkeypatch, capsys)
     run_dir, status = run(repo, monkeypatch)
     _, st = state_of(repo)
     t = st["tasks"]["m1-t1"]
-    assert status == "done" and agents.roles()[-2:] == ["coder", "pr-critic"]
-    review = agents.calls[-1]
+    assert status == "done" and agents.roles()[-3:] == ["coder", "pr-critic", "lessons"]
+    review = agents.calls[-2]
     assert review["cwd"].name == f"{run_dir.name}--m1-t1" and "# Task diff to review: m1-t1" in review["prompt"]
     assert "a.txt" in review["prompt"] and review["session"] is None
     merge = [a for a in gh_log(repo) if a[:2] == ["pr", "merge"]][0]
@@ -646,7 +675,7 @@ def test_one_no_gets_a_fix_then_checks_ci_and_critic_again(repo, agents, monkeyp
     run_dir, status = run(repo, monkeypatch)
     _, st = state_of(repo)
     t = st["tasks"]["m1-t1"]
-    assert status == "done" and agents.roles()[-4:] == ["coder", "pr-critic", "coder", "pr-critic"]
+    assert status == "done" and agents.roles()[-5:] == ["coder", "pr-critic", "coder", "pr-critic", "lessons"]
     fix = coder_calls(agents)[1]
     assert fix["prompt"].startswith("# The code critic said no\n")
     assert "a.txt: a.txt is wrong → fix a.txt\ntests: tests is wrong → fix tests\n" in fix["prompt"]
@@ -707,7 +736,7 @@ def test_critic_waits_for_ci_to_pass(repo, agents, monkeypatch, tmp_path):
     log = []
     agents.pr_critic = [seen(log, repo, tmp_path, PASS)]
     _, status = run(repo, monkeypatch)
-    assert status == "done" and agents.roles()[-3:] == ["coder", "coder", "pr-critic"]
+    assert status == "done" and agents.roles()[-4:] == ["coder", "coder", "pr-critic", "lessons"]
     assert [entry[1] for entry in log] == [2]
 
 
@@ -722,7 +751,7 @@ def test_critic_reviews_the_new_head_after_sync(repo, agents, monkeypatch, tmp_p
     t = st["tasks"]["m1-t1"]
     assert status == "done" and len(log) == 2 and log[0][2] != log[1][2]
     assert t["critic_sha"] == t["passed_sha"] == log[1][2] and "critic_rounds" not in t
-    assert "other.txt" not in agents.calls[-1]["prompt"].split("# Task diff to review")[1]
+    assert "other.txt" not in agents.calls[-2]["prompt"].split("# Task diff to review")[1]
 
 
 def test_a_block_with_no_items_is_a_pass(repo, agents, monkeypatch):
@@ -770,9 +799,9 @@ def test_stop_during_the_review_resumes_and_merges_once(repo, agents, monkeypatc
     assert st["tasks"]["m1-t1"]["status"] == "review" and "critic_sha" not in st["tasks"]["m1-t1"]
     n, before = len(agents.calls), progress(repo, tmp_path)
     assert resume(repo, run_dir) == "done"
-    assert agents.roles()[n:] == ["pr-critic"]
+    assert agents.roles()[n:] == ["pr-critic", "lessons"]
     after = progress(repo, tmp_path)
-    assert after[0] == before[0] + 1 and after[1] > before[1]  # checks and CI ran again
+    assert after[0] == before[0] + 2 and after[1] > before[1]  # checks and CI ran again (+1 for the lessons commit)
     assert merges(repo) == [state_of(repo)[1]["tasks"]["m1-t1"]["pr"]]
 
 
@@ -809,7 +838,7 @@ def test_resume_does_not_review_a_passed_head_again(repo, agents, monkeypatch):
     run_dir, st = stop_run(repo, monkeypatch)
     n = len(agents.calls)
     assert resume(repo, run_dir) == "done"
-    assert agents.calls[n:] == [] and verdicts(run_dir) == ["m1-t1-r1.json"]
+    assert agents.roles()[n:] == ["lessons"] and verdicts(run_dir) == ["m1-t1-r1.json"]
 
 
 # ----- reports -----

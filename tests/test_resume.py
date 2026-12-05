@@ -50,7 +50,7 @@ def test_interrupt_during_coder_then_resume_skips_m1_and_resumes_session(repo, a
     _, status = resume(repo, run_dir, monkeypatch)
     later = agents.calls[n:]
     assert status == "done"
-    assert [c["role"] for c in later] == ["coder", "pr-critic"]  # no m1 work, no new m2 spec
+    assert [c["role"] for c in later] == ["coder", "pr-critic", "lessons"]  # no m1 work, no new m2 spec
     assert later[0]["session"]["id"] == saved
     assert "finish the work" in later[0]["prompt"]
 
@@ -61,7 +61,7 @@ def test_half_built_milestone_with_passing_checks_still_resumes_coder(repo, agen
     assert st["tasks"]["m2-t1"]["finished"] is False
     agents.coder = [commit_file("rest.txt", "m2 t2: rest")]
     resume(repo, run_dir, monkeypatch)
-    assert agents.roles()[-2:] == ["coder", "pr-critic"]
+    assert agents.roles()[-3:] == ["coder", "pr-critic", "lessons"]
 
 
 def test_escalated_resume_gets_a_fresh_budget(repo, agents, monkeypatch):
@@ -96,7 +96,7 @@ def test_human_fix_during_code_marks_coded_without_agent_call(repo, agents, monk
     agents.coder = [commit_file("b.txt", "m2 t1: b")]
     _, status = resume(repo, run_dir, monkeypatch)
     later = [c["role"] for c in agents.calls[n:]]
-    assert status == "done" and later == ["pr-critic", "spec-writer", "plan-critic", "coder", "pr-critic"]  # no m1 coder
+    assert status == "done" and later == ["pr-critic", "spec-writer", "plan-critic", "coder", "pr-critic", "lessons"]  # no m1 coder
     assert "m1 t1: uncommitted changes before resume" in sh(wt, "git", "log", "--format=%s")
 
 
@@ -110,7 +110,7 @@ def test_ctrl_c_at_spec_gate_is_resumable_and_shows_the_gate(repo, agents, monke
     n = len(agents.calls)
     _, status = resume(repo, run_dir, monkeypatch, "approve")
     assert status == "done" and "why: resumed" in capsys.readouterr().out
-    assert [c["role"] for c in agents.calls[n:]] == ["coder", "pr-critic"]  # spec not rewritten
+    assert [c["role"] for c in agents.calls[n:]] == ["coder", "pr-critic", "lessons"]  # spec not rewritten
 
 
 def test_abort_typed_at_spec_gate_still_aborts(repo, agents, monkeypatch):
@@ -210,7 +210,7 @@ def test_usage_limit_during_coder_stops_then_resume_finishes(repo, agents, monke
     agents.coder = [commit_file("b.txt", "m2 t1: b")]
     _, status = resume(repo, run_dir, monkeypatch)
     later = agents.calls[n:]
-    assert status == "done" and [c["role"] for c in later] == ["coder", "coder", "pr-critic"]  # no m1 work
+    assert status == "done" and [c["role"] for c in later] == ["coder", "coder", "pr-critic", "lessons"]  # no m1 work
     assert {c["session"]["id"] for c in later[:2]} == {st["tasks"]["m2-t1"]["session"]}
     assert state_of(repo)[1]["status"] == "done"
 
@@ -240,4 +240,4 @@ def test_usage_limit_during_plan_critic_resumes_at_the_gate(repo, agents, monkey
     agents.coder = [commit_file("b.txt", "m2 t1: b")]
     _, status = resume(repo, run_dir, monkeypatch, "approve")
     assert status == "done" and "why: resumed" in capsys.readouterr().out
-    assert [c["role"] for c in agents.calls[n:]] == ["coder", "pr-critic"]  # spec not rewritten, plan critic not rerun
+    assert [c["role"] for c in agents.calls[n:]] == ["coder", "pr-critic", "lessons"]  # spec not rewritten, plan critic not rerun
